@@ -9,6 +9,7 @@
     "start": "node scripts/start-enterprise.mjs",
     "start:supervised": "node scripts/enterprise-supervisor.mjs",
     "lint": "eslint src scripts",
+    "test:split-mode:live": "node --test scripts/tests/split-mode-live-backend.test.mjs",
     "security:baseline": "node --test scripts/tests/security-baseline-contract.test.mjs && npm audit --omit=dev"
   },
   "overrides": {

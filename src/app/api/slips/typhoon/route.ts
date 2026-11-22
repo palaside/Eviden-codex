@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { z } from "zod";
 import { NextResponse } from "next/server";
 import { SlipExtractionSchema } from "@/schemas/slip.schema";
 import { validateTyphoonUpload } from "@/utils/typhoon-ocr-contract.mjs";
@@ -29,6 +30,23 @@ const SYSTEM_PROMPT = `คุณเป็นระบบ OCR เชี่ยว�
 3. ปีพุทธศักราชให้ลบ 543 ก่อนใส่ date
 4. ส่ง JSON เท่านั้น ห้ามมี Markdown หรือคำอธิบาย`;
 
+const DetectionSchema = z.object({
+  slips: z.array(z.object({
+    bbox_1000: z.tuple([z.number().min(0).max(1000), z.number().min(0).max(1000), z.number().min(0).max(1000), z.number().min(0).max(1000)]),
+    visual_cues: z.array(z.string()).default([]),
+    data: SlipExtractionSchema,
+  })).max(20),
+  chat_lines: z.array(z.object({
+    text: z.string().min(1),
+    bbox_1000: z.tuple([z.number().min(0).max(1000), z.number().min(0).max(1000), z.number().min(0).max(1000), z.number().min(0).max(1000)]),
+    confidence: z.number().min(0).max(1),
+  })).max(1000).default([]),
+});
+
+const DETECTION_PROMPT = `อ่านข้อความที่เห็นจริงนอกสลิปและตรวจหาสลิปในภาพ คืน JSON เท่านั้น:
+{"slips":[{"bbox_1000":[บน,ซ้าย,ล่าง,ขวา],"visual_cues":["องค์ประกอบที่เห็น"],"data":${SYSTEM_PROMPT.slice(SYSTEM_PROMPT.indexOf("{"), SYSTEM_PROMPT.lastIndexOf("}") + 1)}}],"chat_lines":[{"text":"ข้อความแชทจริงนอกกรอบสลิป","bbox_1000":[บน,ซ้าย,ล่าง,ขวา],"confidence":0.0}]}
+พิกัดเป็นสเกล 0-1000 อ้างภาพที่ส่ง ข้อความในกรอบสลิปห้ามอยู่ใน chat_lines และข้อความแชทห้ามเติมค่าใน data; ไม่พบให้คืน array ว่าง ข้อมูลทุกค่าเป็น candidate รอตรวจ`;
+
 export async function POST(request: Request) {
   try {
     const formData = await request.formData();
@@ -38,6 +56,7 @@ export async function POST(request: Request) {
     if (!file) {
       return NextResponse.json({ success: false, message: "ไม่พบไฟล์" }, { status: 400 });
     }
+    const detectSlips = formData.get("mode") === "detect";
 
     const invalidUpload = validateTyphoonUpload({
       consentHeader: request.headers.get("x-evidence-upload-consent"),
@@ -71,7 +90,7 @@ export async function POST(request: Request) {
         {
           role: "user",
           content: [
-            { type: "text", text: SYSTEM_PROMPT },
+            { type: "text", text: detectSlips ? DETECTION_PROMPT : SYSTEM_PROMPT },
             {
               type: "image_url",
               image_url: {
@@ -116,6 +135,22 @@ export async function POST(request: Request) {
       parsed = JSON.parse(cleanJson);
     } catch {
       return NextResponse.json({ success: false, message: "ผลลัพธ์จาก Typhoon OCR ไม่ใช่ JSON ที่ถูกต้อง" }, { status: 422 });
+    }
+
+    if (detectSlips) {
+      const validatedDetections = DetectionSchema.safeParse(parsed);
+      if (!validatedDetections.success) {
+        return NextResponse.json({ success: false, message: "ผลตรวจจับกรอบสลิปจาก OpenTyphoon ไม่ตรงสัญญาข้อมูล" }, { status: 422 });
+      }
+      return NextResponse.json({
+        success: true,
+        candidates: validatedDetections.data.slips.map((candidate) => ({
+          ...candidate,
+          visual_cues: candidate.visual_cues.length ? candidate.visual_cues : ["OpenTyphoon ตรวจพบกรอบที่เสนอให้ตรวจทาน"],
+        })),
+        chat_lines: validatedDetections.data.chat_lines,
+        metadata: { file_name: file.name, mime_type: mimeType, sha256, model: "typhoon-ocr", extracted_at: new Date().toISOString() },
+      });
     }
 
     const validated = SlipExtractionSchema.safeParse(parsed);

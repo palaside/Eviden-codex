@@ -17,6 +17,7 @@ import type { CourtCoverSheetData, HashManifestEntry } from "@/types/cover-sheet
 import CourtCoverSheet from "@/components/CourtCoverSheet";
 import HashManifestTable from "@/components/HashManifestTable";
 import ExecutiveSummarySheet from "@/components/ExecutiveSummarySheet";
+import UnifiedTimelineModal from "@/components/UnifiedTimelineModal";
 import MasterDossierFullBook from "@/components/MasterDossierFullBook";
 import TyphoonOcrReview from "@/components/TyphoonOcrReview";
 import { ModeProvider } from "@/context/ModeContext";
@@ -32,9 +33,9 @@ import {
   resolveWebHeaderStatus,
   fitCanvasText,
 } from "@/utils/forensic-header-machine";
-import { extractSlipsLocally } from "@/utils/local-qr-extractor";
+import type { LocalSlipCandidate } from "@/utils/local-qr-extractor";
+import { detectSlipsWithFallback, excludeSlipTextLines } from "@/utils/remote-slip-detection-client.mjs";
 import { clearUnreproducedAiNames, findMatchingSlipRecord, getAiFilledFields, mergeAiSlipProposal, projectAiSlipBounds, retainAiOnlyRecordsAfterReprocess, retainSenderNameAfterReprocess } from "@/utils/ai-slip-candidate.mjs";
-import { extractSlipCandidatesWithLocalOcr, getCachedChatEvidenceLayers, readChatPreflight } from "@/utils/local-slip-ocr";
 import { explainSlipOcrRegionRejection } from "@/utils/slip-ocr-trace.mjs";
 import { finalizeSlipCandidates } from "@/utils/finalize-slip-candidates.mjs";
 import { buildSlipExtractionStatus, buildSlipQrWarning } from "@/utils/slip-extraction-status.mjs";
@@ -42,6 +43,7 @@ import { selectSlipTemplate } from "@/utils/slip-template-registry.mjs";
 import { buildTemplateFieldPlan, mergeTemplateAndOcrFields, toCanonicalFieldName } from "@/utils/template-field-crops.mjs";
 import { mergeGeminiFieldBundle } from "@/utils/gemini-field-bundle.mjs";
 import { fetchWithTimeout } from "@/utils/fetch-with-timeout.mjs";
+import { segmentOcrTextLines } from "@/utils/two-layer-segmentation.mjs";
 
 const QR_OCR_JOB_TIMEOUT_MS = 120_000;
 const DERIVED_IMAGE_REQUEST_TIMEOUT_MS = 45_000;
@@ -313,7 +315,7 @@ import { dedupeEmbeddedSlipDetections } from "@/utils/dedupe-embedded-slip-detec
 import { buildNamedCaseOutputPlans, groupImageBatchByPrefix, prepareImageBatch } from "@/utils/prepare-image-batch.mjs";
 import { fitImageToEvidenceBlock } from "@/utils/fit-image-to-evidence-block.mjs";
 import { mapWithConcurrency, runQrThenOcrPasses } from "@/utils/map-with-concurrency";
-import { computeFileSha256, getCachedSlip, setCachedSlip, clearAllSlipCache } from "@/utils/forensic-sha256-cache";
+import { computeFileSha256, clearAllSlipCache } from "@/utils/forensic-sha256-cache";
 import { findExactFileDuplicateGroups } from "@/utils/exact-file-duplicates.mjs";
 import { findReferenceMatchGroups } from "@/utils/reference-match-groups.mjs";
 import { buildChatOcrGroups, findChatSlipCorroborationCandidates, getCorroborationBasisLabel } from "@/utils/chat-slip-corroboration.mjs";
@@ -342,7 +344,8 @@ import { buildDuplicateAuditMatrix, filterVisualPairsByTransactionAnchors, hasCo
 import { buildPixelDuplicateWarnings, buildUniquePixelJobPlan, expandUniquePixelJobResults, findPixelIdenticalPageGroups, type PixelPageOccurrence } from "@/utils/pixel-identical-pages.mjs";
 import { buildQrDecoderDiagnostics } from "@/utils/qr-decoder-fallback.mjs";
 import { buildProcessingWarningEntries } from "@/utils/processing-warning-entries.mjs";
-import { clearEvidenceQueueSnapshot, EXTRACTION_VERSION, loadEvidenceQueueSnapshot, restoreEvidenceQueueSnapshot, saveEvidenceQueueSnapshot, serializeEvidenceQueueSnapshot } from "@/utils/evidence-queue-persistence";
+import { clearEvidenceQueueSnapshot, EXTRACTION_VERSION, listEvidenceTimelineRuns, loadEvidenceQueueSnapshot, restoreEvidenceQueueSnapshot, saveEvidenceQueueSnapshot, saveEvidenceTimelineRun, serializeEvidenceQueueSnapshot } from "@/utils/evidence-queue-persistence";
+import { createEvidenceTimelineRun, validateEvidenceTimelineRun } from "@/utils/evidence-timeline-run.mjs";
 import { buildEvidenceDiagnosticTrace } from "@/utils/evidence-diagnostic-trace.mjs";
 import { classifyUniqueEvidenceItems } from "@/utils/evidence-detection-pipeline.mjs";
 import { matchLegalSignalsInText, getLegalSignalDictionaryMetadata } from "@/utils/legal-signal-matcher.mjs";
@@ -375,6 +378,8 @@ type FieldQualityAssessment = {
   recognition_quality: "pass" | "conflict" | "review_required";
   review_status: "review_required";
 };
+
+type EvidenceTimelineRun = ReturnType<typeof createEvidenceTimelineRun>;
 
 const assessFieldQualityTyped = assessFieldQuality as unknown as (
   input: Record<string, unknown>,
@@ -598,7 +603,9 @@ export default function MasterEvidenceWorkspace() {
     };
   }>>([]);
   const [queuePersistenceReady, setQueuePersistenceReady] = useState(false);
-  const [, setActiveProcessingRunId] = useState<string | null>(null);
+  const [activeProcessingRunId, setActiveProcessingRunId] = useState<string | null>(null);
+  const [timelineRuns, setTimelineRuns] = useState<EvidenceTimelineRun[]>([]);
+  const [timelineModalOpen, setTimelineModalOpen] = useState(false);
   const [selectedItemIndex, setSelectedItemIndex] = useState<number>(0);
   const [selectedSliceIndex, setSelectedSliceIndex] = useState<number>(0);
   const [selectedSlipRecordId, setSelectedSlipRecordId] = useState<string | null>(null);
@@ -932,7 +939,21 @@ export default function MasterEvidenceWorkspace() {
     let active = true;
     void (async () => {
       try {
-        const stored = await loadEvidenceQueueSnapshot();
+        const [storedResult, timelineResult] = await Promise.allSettled([
+          loadEvidenceQueueSnapshot(),
+          listEvidenceTimelineRuns<EvidenceTimelineRun>(),
+        ]);
+        if (timelineResult.status === "fulfilled") {
+          const validRuns = timelineResult.value.filter((run) => validateEvidenceTimelineRun(run).ok);
+          if (active) setTimelineRuns(validRuns);
+          if (timelineResult.value.length !== validRuns.length && active) {
+            setErrorMsg("พบประวัติ Timeline ที่สัญญาข้อมูลไม่ผ่าน จึงไม่แสดงรายการที่ผิดรูปแบบ; ข้อมูลเดิมยังเก็บไว้ตรวจสอบ");
+          }
+        } else if (active) {
+          setErrorMsg(timelineResult.reason instanceof Error ? `อ่านประวัติ Timeline ไม่สำเร็จ: ${timelineResult.reason.message}` : "อ่านประวัติ Timeline ไม่สำเร็จ");
+        }
+        if (storedResult.status === "rejected") throw storedResult.reason;
+        const stored = storedResult.value;
         const restored = await restoreEvidenceQueueSnapshot<typeof stagedQueue[number]>(stored);
         if (!active) {
           restored?.stagedQueue.forEach((item) => URL.revokeObjectURL(item.previewUrl));
@@ -1076,7 +1097,13 @@ export default function MasterEvidenceWorkspace() {
       const body = new FormData();
       body.append("file", item.file, item.file.name);
       body.append("mode", "detect");
-      const response = await fetch(engine === "slipvision" ? "/api/slips/slipvision" : "/api/slips/extract", { method: "POST", body, cache: "no-store" });
+      if (engine === "gemini") body.append("externalOcrConsent", "confirmed");
+      const response = await fetch(engine === "slipvision" ? "/api/slips/slipvision" : "/api/slips/extract", {
+        method: "POST",
+        headers: engine === "gemini" ? { "x-evidence-upload-consent": "confirmed" } : undefined,
+        body,
+        cache: "no-store",
+      });
       const result = await response.json() as {
         success: boolean;
         message?: string;
@@ -1356,6 +1383,28 @@ export default function MasterEvidenceWorkspace() {
     }
   };
 
+  const openTimelineSource = (source: { evidence_id: string; page_number: number | null }) => {
+    let itemIndex = stagedQueue.findIndex((item) => item.id === source.evidence_id);
+    if (itemIndex < 0) {
+      setErrorMsg(`ไม่พบไฟล์ต้นฉบับ ${source.evidence_id} ในคิวเครื่องนี้`);
+      return;
+    }
+    if (stagedQueue[itemIndex].stitchedIntoItemId) {
+      itemIndex = stagedQueue.findIndex((item) => item.id === stagedQueue[itemIndex].stitchedIntoItemId);
+    }
+    if (itemIndex < 0) return;
+    const item = stagedQueue[itemIndex];
+    const pageNumber = source.page_number;
+    const mappedPage = pageNumber == null ? -1 : item.chatStreamPageNumbers?.indexOf(pageNumber) ?? -1;
+    const sliceIndex = item.category === "CHAT" && pageNumber != null
+      ? Math.max(0, Math.min(mappedPage >= 0 ? mappedPage : pageNumber - 1, (item.chatSlices?.length || 1) - 1))
+      : 0;
+    selectEvidenceItem(itemIndex, sliceIndex);
+    setSelectedSlipRecordId(null);
+    setCenterView("EVIDENCE_A4");
+    setTimelineModalOpen(false);
+  };
+
   const openSlipSourcePage = (record: { id?: string; sourceItemId: string; chatPage: string }) => {
     let itemIndex = stagedQueue.findIndex((item) => item.id === record.sourceItemId);
     if (itemIndex < 0) return;
@@ -1512,6 +1561,27 @@ export default function MasterEvidenceWorkspace() {
 
     setLoading(true);
     const processingRunId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const processingRunStartedAt = new Date().toISOString();
+    const persistTimelineSnapshot = async (
+      queue: typeof stagedQueue,
+      stage: string,
+      status: "QUEUED" | "RUNNING" | "COMPLETED" | "PARTIAL" | "FAILED" | "INTERRUPTED",
+    ) => {
+      const run = createEvidenceTimelineRun({
+        runId: processingRunId,
+        mode: evidenceMode,
+        stage,
+        status,
+        startedAt: processingRunStartedAt,
+        updatedAt: new Date().toISOString(),
+        queue,
+      });
+      const validation = validateEvidenceTimelineRun(run);
+      if (!validation.ok) throw new Error(`Timeline run validation failed: ${validation.errors.join(", ")}`);
+      await saveEvidenceTimelineRun(run);
+      setTimelineRuns((current) => [run, ...current.filter((item) => item.run_id !== processingRunId)]
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at)));
+    };
     setActiveProcessingRunId(processingRunId);
     setErrorMsg(null);
     setAiScanMessage(null);
@@ -1527,7 +1597,7 @@ export default function MasterEvidenceWorkspace() {
     const uniqueDetections = await classifyUniqueEvidenceItems(orderedBatch.map((occurrence) => {
       const item = itemsById.get(occurrence.id)!;
       return { ...occurrence, file: item.file };
-    }), detectImageType);
+    }), detectImageType, evidenceMode);
     const detectionsById = new Map(uniqueDetections);
     let currentQueue = orderedBatch.map((occurrence) => {
       const item = itemsById.get(occurrence.id)!;
@@ -1558,9 +1628,18 @@ export default function MasterEvidenceWorkspace() {
     });
     setStagedQueue(currentQueue);
 
+    try {
+      await persistTimelineSnapshot(currentQueue, "INTAKE_AND_DEDUP", "RUNNING");
+    } catch (error) {
+      setLoading(false);
+      setActiveProcessingRunId(null);
+      setErrorMsg(error instanceof Error ? `บันทึก Run สำหรับ Timeline ไม่สำเร็จ จึงหยุดก่อนประมวลผล: ${error.message}` : "บันทึก Run สำหรับ Timeline ไม่สำเร็จ จึงหยุดก่อนประมวลผล");
+      return;
+    }
+
     // Derived images are processing aids only. The original File and its
-    // SHA-256 remain the chain-of-custody source; QR/OCR may use the derived
-    // File when Upscayl succeeds, otherwise processing continues review-only.
+    // SHA-256 remain the chain-of-custody source; Python/OpenCV is the primary
+    // local engine, and processing remains review-only if enhancement fails.
     currentQueue = await mapWithConcurrency(currentQueue, 1, async (item, index) => {
       if (item.isDuplicate) return item;
       setBatchProgress({ current: index + 1, total: currentQueue.length, currentFileName: item.file.name, phase: "สร้างภาพอนุพันธ์สำหรับ QR/OCR (ต้นฉบับไม่เปลี่ยน)" });
@@ -1578,7 +1657,7 @@ export default function MasterEvidenceWorkspace() {
           derivedImage?: string;
         } | null;
         if (!response.ok || !payload?.success || !payload.derivedImage || !payload.metadata) {
-          const selected = selectDerivedProcessingSource(item.file, { status: payload?.status || "unavailable", message: payload?.message || `Upscayl ตอบกลับ HTTP ${response.status}` });
+          const selected = selectDerivedProcessingSource(item.file, { status: payload?.status || "unavailable", message: payload?.message || `ระบบสร้างภาพช่วยอ่านตอบกลับ HTTP ${response.status}` });
           return { ...item, processingFile: selected.file, processingWarnings: [...(item.processingWarnings || []), selected.warning].filter(Boolean) };
         }
         const derivedBlob = await (await fetch(payload.derivedImage)).blob();
@@ -1592,13 +1671,18 @@ export default function MasterEvidenceWorkspace() {
           selectedReviewArtifactId: "",
           reviewPreviewUrl: payload.derivedImage,
           enhancementArtifact: { ...payload.metadata, status: payload.metadata.status || "success", reviewOnly: true },
-          processingWarnings: [...(item.processingWarnings || []), "QR/OCR ใช้ภาพอนุพันธ์จาก Upscayl; ต้นฉบับและ SHA-256 ไม่เปลี่ยน"],
+          processingWarnings: [...(item.processingWarnings || []), `QR/OCR ใช้ภาพอนุพันธ์จาก ${payload.metadata.engine === "opencv-forensic-fallback" ? "Python/OpenCV" : payload.metadata.engine}; ต้นฉบับและ SHA-256 ไม่เปลี่ยน`],
         };
       } catch (error) {
         return { ...item, processingFile: item.file, processingWarnings: [...(item.processingWarnings || []), `สร้างภาพอนุพันธ์ไม่สำเร็จ; ใช้ต้นฉบับต่อและคงสถานะรอตรวจทาน (${error instanceof Error ? error.message : "unknown error"})`] };
       }
     });
     setStagedQueue(currentQueue);
+    try {
+      await persistTimelineSnapshot(currentQueue, "IMAGE_PREPARATION", "RUNNING");
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? `อัปเดตสถานะ Timeline ไม่สำเร็จ: ${error.message}` : "อัปเดตสถานะ Timeline ไม่สำเร็จ");
+    }
     let updatedManifest = [...manifestList];
     currentQueue.filter((item) => item.isDuplicate).forEach((item) => {
       const meta = item.meta;
@@ -1634,23 +1718,18 @@ export default function MasterEvidenceWorkspace() {
     chatIndices.forEach((itemIndex) => chatStreamPageNumbersByItem.set(currentQueue[itemIndex].id, []));
     let stitchedStreams: StitchedChatStream[] = [];
     try {
-      const preflightByItem = chatIndices.length > 1
-        ? await mapWithConcurrency(chatIndices, 2, async (itemIndex, orderIndex) => {
-          const item = currentQueue[itemIndex];
-          return await readChatPreflight(item.processingFile || item.file, orderIndex).catch(() => null);
-        })
-        : [];
-      const timestampedInputs = await Promise.all(chatIndices.map(async (itemIndex, index) => {
+      // Chat order is based on capture metadata and upload order; OCR itself runs
+      // in the selected remote provider below, not in the local preflight pass.
+      const timestampedInputs = await Promise.all(chatIndices.map(async (itemIndex) => {
         const item = currentQueue[itemIndex];
-        const preflight = preflightByItem[index] || null;
         return {
           id: item.id,
           file: item.processingFile || item.file,
           fileName: item.file.name,
           sha256: item.meta?.sha256 || "",
           captureTime: await readImageCaptureTime(item.processingFile || item.file),
-          eventTime: preflight?.eventTime || null,
-          ocrLines: preflight?.lines || [],
+          eventTime: null,
+          ocrLines: [],
         };
       }));
       const timeline = sortChatInputsByCaptureTime(timestampedInputs);
@@ -1811,6 +1890,7 @@ export default function MasterEvidenceWorkspace() {
     const qrScanDiagnosticsByPage = new Map<string, NonNullable<ChatEvidenceLayerPage["qrScanDiagnostic"]>>();
     const ocrRetryDiagnosticsByItem = new Map<string, Set<string>>();
     const ocrDiagnosticTraceByItem = new Map<string, SlipOcrDiagnosticTrace>();
+    const remoteChatLayersByJob = new Map<string, ReturnType<typeof segmentOcrTextLines>>();
     const recordFailedPage = (failures: Map<string, Set<number>>, itemId: string, pageNumber: number) => {
       const pages = failures.get(itemId) || new Set<number>();
       pages.add(pageNumber);
@@ -1823,35 +1903,20 @@ export default function MasterEvidenceWorkspace() {
       2,
       async (job) => {
         try {
-          return await withQrOcrTimeout(extractSlipsLocally(job.kind === "CHAT" ? job.slice.canvas : job.file, {
-            diagnosticProbeRegion: job.kind === "CHAT" && job.slice.streamPageNumber === 11
-              ? { x: 370, y: 560, width: 140, height: 140 }
-              : undefined,
-            onScanDiagnostics: (diagnostics) => qrScanDiagnosticsByPage.set(
-              job.kind === "CHAT" ? `${job.itemId}:${job.sliceOffset}` : `${job.itemId}:slip`,
-              diagnostics,
-            ),
-            onError: () => recordFailedPage(
-              qrFailedPagesByItem,
-              job.itemId,
-              job.kind === "CHAT" ? job.slice.sliceIndex : 1,
-            ),
-          }), "QR scan");
+          return [];
         } catch {
           recordFailedPage(qrFailedPagesByItem, job.itemId, job.kind === "CHAT" ? job.slice.sliceIndex : 1);
           return [];
         } finally {
           qrPagesCompleted += 1;
-          setBatchProgress({ current: qrPagesCompleted, total: qrJobPlan.jobs.length, currentFileName: job.fileName, phase: "ค้นหา QR ในหน้าไม่ซ้ำทุกไบต์" });
+          setBatchProgress({ current: qrPagesCompleted, total: qrJobPlan.jobs.length, currentFileName: job.fileName, phase: "เตรียมหน้าไม่ซ้ำเพื่อส่งตรวจด้วย Gemini" });
         }
       },
       async (job, qrCandidates, pageIndex) => {
         try {
           let sourceCanvas: HTMLCanvasElement;
-          let workerSlot: number;
           if (job.kind === "CHAT") {
             sourceCanvas = job.slice.canvas;
-            workerSlot = pageIndex;
           } else {
             const bitmap = await createImageBitmap(job.file);
             sourceCanvas = document.createElement("canvas");
@@ -1864,19 +1929,50 @@ export default function MasterEvidenceWorkspace() {
             }
             context.drawImage(bitmap, 0, 0);
             bitmap.close();
-            workerSlot = pageIndex;
           }
-          const ocrCandidates = await withQrOcrTimeout(extractSlipCandidatesWithLocalOcr(sourceCanvas, qrCandidates, workerSlot, {
-            jobKind: job.kind,
-            onRetryDiagnostic: (message) => {
-              const diagnostics = ocrRetryDiagnosticsByItem.get(job.itemId) || new Set<string>();
-              diagnostics.add(message);
-              ocrRetryDiagnosticsByItem.set(job.itemId, diagnostics);
-            },
-          }), "OCR", job.kind === "SLIP" ? 300_000 : QR_OCR_JOB_TIMEOUT_MS);
-          const trace = ocrCandidates.find((candidate) => candidate.ocrDiagnosticTrace)?.ocrDiagnosticTrace;
-          if (trace) ocrDiagnosticTraceByItem.set(job.itemId, trace);
-          return finalizeSlipCandidates(qrCandidates, ocrCandidates);
+          const requestFile = job.kind === "SLIP"
+            ? job.file
+            : await new Promise<File>((resolve, reject) => sourceCanvas.toBlob((blob) => {
+                if (!blob) { reject(new Error("สร้างไฟล์ภาพหน้าสำหรับ OCR ไม่สำเร็จ")); return; }
+                resolve(new File([blob], `${job.fileName}.page-${job.slice.streamPageNumber || job.slice.sliceIndex}.png`, { type: "image/png" }));
+              }, "image/png"));
+          const remoteResult = await withQrOcrTimeout(
+            detectSlipsWithFallback(requestFile),
+            "Gemini / OpenTyphoon OCR",
+            job.kind === "SLIP" ? 300_000 : QR_OCR_JOB_TIMEOUT_MS,
+          );
+          if (remoteResult.metadata.sha256 !== await computeFileSha256(requestFile)) {
+            throw new Error("SHA-256 ที่บริการ OCR ตอบกลับไม่ตรงกับภาพที่ส่ง");
+          }
+          if (job.kind === "CHAT") {
+            const textLines = excludeSlipTextLines(remoteResult.chat_lines, remoteResult.candidates).flatMap((line) => {
+              const bounds = projectAiSlipBounds(line.bbox_1000, sourceCanvas.width, sourceCanvas.height);
+              return bounds ? [{ text: line.text, confidence: line.confidence, bounds }] : [];
+            });
+            remoteChatLayersByJob.set(`${job.itemId}:${job.sliceOffset}`, segmentOcrTextLines(
+              textLines,
+              { width: sourceCanvas.width, height: sourceCanvas.height },
+            ));
+          }
+          const remoteCandidates = remoteResult.candidates.flatMap((candidate) => {
+            const bounds = projectAiSlipBounds(candidate.bbox_1000, sourceCanvas.width, sourceCanvas.height);
+            if (!bounds || bounds.width < 5 || bounds.height < 5) return [];
+            const crop = document.createElement("canvas");
+            crop.width = bounds.width;
+            crop.height = bounds.height;
+            const context = crop.getContext("2d");
+            if (!context) return [];
+            context.drawImage(sourceCanvas, bounds.x, bounds.y, bounds.width, bounds.height, 0, 0, bounds.width, bounds.height);
+            return [{
+              bounds,
+              cropDataUrl: crop.toDataURL("image/png"),
+              data: {
+                ...candidate.data,
+                warnings: [...(candidate.data.warnings || []), `สกัดด้วย ${remoteResult.provider}; กรอบเสนอโดย AI และรอตรวจทาน`],
+              },
+            }];
+          });
+          return finalizeSlipCandidates([], remoteCandidates);
         } catch (error) {
           recordFailedPage(ocrFailedPagesByItem, job.itemId, job.kind === "CHAT" ? job.slice.sliceIndex : 1);
           const message = error instanceof Error ? error.message : String(error);
@@ -1887,7 +1983,7 @@ export default function MasterEvidenceWorkspace() {
             schemaVersion: "digital-evidence.slip-ocr-trace.v2" as const,
             sourceDimensions: { width: 0, height: 0 },
             objectBounds: [],
-            qrBounds: qrCandidates.map(({ bounds }) => ({ ...bounds })),
+            qrBounds: [],
             attempts: [],
             regions: [],
             parserRejectionReasons: [`web-process-ocr-exception:${message}`],
@@ -1898,12 +1994,12 @@ export default function MasterEvidenceWorkspace() {
             ocrDiagnosticTrace: fallbackTrace,
             data: {
               ...candidate.data,
-              warnings: [...(candidate.data.warnings || []), `local OCR ไม่ส่งผลกลับจากเว็บ: ${message}`],
+              warnings: [...(candidate.data.warnings || []), `การสกัดด้วย Gemini/OpenTyphoon ไม่สำเร็จ: ${message}`],
             },
           }));
         } finally {
           ocrPagesCompleted += 1;
-          setBatchProgress({ current: ocrPagesCompleted, total: qrJobPlan.jobs.length, currentFileName: job.fileName, phase: "OCR หน้าไม่ซ้ำทุกไบต์ภายในเครื่อง" });
+          setBatchProgress({ current: ocrPagesCompleted, total: qrJobPlan.jobs.length, currentFileName: job.fileName, phase: "สกัดกรอบสลิปด้วย Gemini / OpenTyphoon" });
         }
       },
       (phase) => {
@@ -1913,7 +2009,7 @@ export default function MasterEvidenceWorkspace() {
           current: 0,
           total: qrJobPlan.jobs.length,
           currentFileName: qrJobPlan.jobs[0]?.fileName || "",
-          phase: "เริ่ม OCR หลัง QR pass เสร็จ",
+          phase: "เริ่มสกัดด้วย Gemini ก่อน แล้วสำรอง OpenTyphoon เมื่อจำเป็น",
         });
       },
     );
@@ -1929,7 +2025,7 @@ export default function MasterEvidenceWorkspace() {
         recordFailedPage(ocrFailedPagesByItem, job.itemId, job.slice.sliceIndex);
       }
     });
-    type QrSlipCandidate = Awaited<ReturnType<typeof extractSlipsLocally>>[number];
+    type QrSlipCandidate = LocalSlipCandidate;
     const candidatesByItem = new Map<string, Map<number, QrSlipCandidate[]>>();
     const slipCandidatesByItem = new Map<string, QrSlipCandidate[]>();
     const qrDecoderDiagnosticsByItem = new Map<string, Set<string>>();
@@ -1951,7 +2047,7 @@ export default function MasterEvidenceWorkspace() {
       candidatesByItem.set(job.itemId, pages);
       recordQrDecoderRoutes(job.itemId, candidatesByQrJob[index]);
 
-      const layers = getCachedChatEvidenceLayers(job.slice.canvas);
+      const layers = remoteChatLayersByJob.get(`${job.itemId}:${job.sliceOffset}`);
       if (!layers) return;
       const mapBounds = (bounds: { x: number; y: number; width: number; height: number }) => {
         const streamBounds = mapSliceBoundsToSource(bounds, {
@@ -1978,83 +2074,18 @@ export default function MasterEvidenceWorkspace() {
       const pageLayers: ChatEvidenceLayerPage = {
         schemaVersion: "digital-evidence.two-layer.v2",
         pageNumber: job.slice.streamPageNumber || job.slice.sliceIndex,
-        ocrDiagnosticTrace: layers.ocrDiagnosticTrace,
+        ocrDiagnosticTrace: undefined,
         qrScanDiagnostic: qrScanDiagnosticsByPage.get(`${job.itemId}:${job.sliceOffset}`),
         layer1: layers.layer1.map((object) => ({ ...object, ...mapBounds(object.bounds) }) as ChatEvidenceLayerPage["layer1"][number]),
         layer2: layers.layer2.map((line) => ({ ...line, ...mapBounds(line.bounds) })),
         searchableTextOverlay: layers.searchableTextOverlay?.map((line) => ({ ...line, ...mapBounds(line.bounds), searchable: true as const })),
         stitchAudit: stitchedStreams.find((stream) => stream.sourceSegments.some((segment) => segment.sourceItemId === job.itemId))?.stitchAudit,
-        warnings: [
-          ...layers.warnings,
-          `Semantic segmentation แบบ heuristic; grayscale mask ${layers.maskCoverage === null ? "ไม่มี" : `${(layers.maskCoverage * 100).toFixed(1)}%`} · HSV/LAB color mask ${layers.colorMaskCoverage === null ? "ไม่มี" : `${(layers.colorMaskCoverage * 100).toFixed(1)}%`}. ผลทุกกรอบเป็น candidate รอตรวจ ไม่ใช่การยืนยันชนิดวัตถุ`,
-        ],
+        warnings: ["อ่านข้อความและกรอบสลิปด้วย Gemini; ใช้ OpenTyphoon typhoon-ocr เมื่อ Gemini ล้มเหลว · ผลทุกกรอบเป็น candidate รอตรวจ"],
       };
       const itemLayers = chatEvidenceLayersByItem.get(job.itemId) || [];
       itemLayers.push(pageLayers);
       chatEvidenceLayersByItem.set(job.itemId, itemLayers);
     });
-
-    // A QR can be missed when chat segmentation splits the embedded slip; retry the
-    // original only for detector-confirmed hybrid images with no page-level QR result.
-    for (const itemIndex of chatIndices) {
-      const item = currentQueue[itemIndex];
-      if (item.detectType !== "TYPE_CHAT_WITH_SLIP") continue;
-      const slices = chatSlicesByItem.get(item.id) || [];
-      const pageCandidates = candidatesByItem.get(item.id);
-      if (!slices.length || slices.some((_, sliceOffset) => (pageCandidates?.get(sliceOffset) || []).length > 0)) continue;
-
-      try {
-        setBatchProgress({ current: itemIndex + 1, total: currentQueue.length, currentFileName: item.file.name, phase: "ตรวจ QR/OCR ซ้ำบนภาพที่ปรับปรุงแล้วของแชทที่มีสลิป" });
-        const bitmap = await createImageBitmap(item.processingFile || item.file);
-        const sourceCanvas = document.createElement("canvas");
-        sourceCanvas.width = bitmap.width;
-        sourceCanvas.height = bitmap.height;
-        const context = sourceCanvas.getContext("2d");
-        if (!context) {
-          bitmap.close();
-          throw new Error("เตรียมภาพต้นฉบับสำหรับตรวจสลิปไม่สำเร็จ");
-        }
-        context.drawImage(bitmap, 0, 0);
-        const sourceWidth = bitmap.width;
-        bitmap.close();
-
-        const qrCandidates = await extractSlipsLocally(sourceCanvas, {
-          onError: () => recordFailedPage(qrFailedPagesByItem, item.id, 1),
-        });
-        if (!qrCandidates.length) continue;
-        recordQrDecoderRoutes(item.id, qrCandidates);
-        const ocrCandidates = await extractSlipCandidatesWithLocalOcr(sourceCanvas, qrCandidates, 0, {
-          jobKind: "CHAT",
-          onRetryDiagnostic: (message) => {
-            const diagnostics = ocrRetryDiagnosticsByItem.get(item.id) || new Set<string>();
-            diagnostics.add(message);
-            ocrRetryDiagnosticsByItem.set(item.id, diagnostics);
-          },
-        });
-        const sourceCandidates = finalizeSlipCandidates(qrCandidates, ocrCandidates);
-        for (const candidate of sourceCandidates) {
-          const mapped = mapSourceSlipCandidateToChatSlice(candidate, {
-            sourceWidth,
-            sourceItemId: item.id,
-            sourceSegments: chatSourceSegmentsByItem.get(item.id) || slices[0].sourceSegments || [],
-            slices,
-          });
-          if (!mapped) continue;
-          const mappedPages = candidatesByItem.get(item.id) || new Map<number, QrSlipCandidate[]>();
-          mappedPages.set(mapped.sliceIndex, [...(mappedPages.get(mapped.sliceIndex) || []), mapped.candidate]);
-          candidatesByItem.set(item.id, mappedPages);
-        }
-        if (sourceCandidates.length) {
-          sourceQrFallbackWarningsByItem.set(item.id, [
-            "ตรวจ QR บนภาพต้นฉบับซ้ำหลังไม่พบในหน้าที่แบ่ง; ผูก candidate กลับหน้าที่ตรงกับพิกัดต้นฉบับแล้ว และยังต้องตรวจทานก่อนยืนยัน",
-          ]);
-        }
-      } catch (error) {
-        const diagnostics = sourceQrFallbackWarningsByItem.get(item.id) || [];
-        diagnostics.push(`ตรวจ QR/OCR ซ้ำบนภาพต้นฉบับไม่สำเร็จ: ${error instanceof Error ? error.message : "ข้อผิดพลาดที่ไม่ทราบสาเหตุ"}`);
-        sourceQrFallbackWarningsByItem.set(item.id, diagnostics);
-      }
-    }
 
     // STEP 1: Process All Slips First (Fact Extraction: Amount, Timestamp, Bank, Ref)
     // All chat QR anchors are found first, then the missing fields are supplemented by local OCR.
@@ -2077,7 +2108,7 @@ export default function MasterEvidenceWorkspace() {
       setStagedQueue(currentQueue);
 
       try {
-        // TIER 1: Permanent SHA-256 Memory & LocalStorage Cache (0ms)
+        // Hash the original evidence before using the remote OCR result.
         const sha256 = await computeFileSha256(targetItem.file);
         const currentSlipCandidate = isSlip ? selectBestSlipCandidate(slipCandidatesByItem.get(targetItem.id) || []) : null;
         const qrOcrSlip = currentSlipCandidate?.data || null;
@@ -2085,7 +2116,7 @@ export default function MasterEvidenceWorkspace() {
           ? ocrDiagnosticTraceByItem.get(targetItem.id)
             || slipCandidatesByItem.get(targetItem.id)?.find((candidate) => candidate.ocrDiagnosticTrace)?.ocrDiagnosticTrace
           : undefined;
-        let slip: SlipExtraction | null = isSlip ? qrOcrSlip || getCachedSlip(sha256) : null;
+        let slip: SlipExtraction | null = isSlip ? qrOcrSlip : null;
         let meta: ExtractionMetadata;
         let embeddedSlips: EmbeddedSlipRecord[] | undefined;
 
@@ -2098,11 +2129,10 @@ export default function MasterEvidenceWorkspace() {
             extracted_at: new Date().toISOString(),
           };
         } else if (isSlip) {
-          // QR detection completed for the whole batch before supplemental chat OCR began.
-          const localQrResult = slipCandidatesByItem.get(targetItem.id)?.[0]?.data || null;
+          const remoteOcrResult = slipCandidatesByItem.get(targetItem.id)?.[0]?.data || null;
 
-          if (localQrResult) {
-            slip = localQrResult;
+          if (remoteOcrResult) {
+            slip = remoteOcrResult;
             meta = {
               file_name: targetItem.file.name,
               mime_type: targetItem.file.type || "image/png",
@@ -2110,9 +2140,8 @@ export default function MasterEvidenceWorkspace() {
               size_bytes: targetItem.file.size,
               extracted_at: new Date().toISOString(),
             };
-            setCachedSlip(sha256, slip);
           } else {
-            // Local-only intake: retain the source for manual review; never invent transaction values.
+            // Retain the source for manual review; never invent transaction values.
             meta = {
               file_name: targetItem.file.name,
               mime_type: targetItem.file.type || "image/png",
@@ -2127,14 +2156,14 @@ export default function MasterEvidenceWorkspace() {
           const slices = chatSlicesByItem.get(targetItem.id) || [];
           const chatSlices = slices.map((s) => s.canvas.toDataURL("image/png"));
 
-          const pageCandidates: Array<{ sliceIndex: number; candidate: Awaited<ReturnType<typeof extractSlipsLocally>>[number] }> = [];
+          const pageCandidates: Array<{ sliceIndex: number; candidate: LocalSlipCandidate }> = [];
           const noCandidatePages: number[] = [];
           const failedPages = new Set([
             ...(qrFailedPagesByItem.get(targetItem.id) || []),
             ...(ocrFailedPagesByItem.get(targetItem.id) || []),
           ]);
           const itemCandidates = candidatesByItem.get(targetItem.id)
-            || new Map<number, Awaited<ReturnType<typeof extractSlipsLocally>>[number][]>();
+            || new Map<number, LocalSlipCandidate[]>();
           for (const [sliceOffset, slice] of slices.entries()) {
             const candidates = itemCandidates.get(sliceOffset) || [];
             if (candidates.length === 0 && !failedPages.has(slice.sliceIndex)) noCandidatePages.push(slice.sliceIndex);
@@ -2409,10 +2438,18 @@ export default function MasterEvidenceWorkspace() {
     setBatchProgress(null);
     setLoading(false);
     setCurrentStep(2);
+    let queueSnapshotSaved = false;
     try {
       await saveEvidenceQueueSnapshot(serializeEvidenceQueueSnapshot(prepareResearchQueueForPersistence(currentQueue), updatedManifest));
+      queueSnapshotSaved = true;
     } catch (error) {
       setErrorMsg(error instanceof Error ? `บันทึกผลประมวลผลในเครื่องไม่สำเร็จ: ${error.message}` : "บันทึกผลประมวลผลในเครื่องไม่สำเร็จ");
+    }
+    try {
+      const hasFailedItems = currentQueue.some((item) => !item.isDuplicate && item.status === "error");
+      await persistTimelineSnapshot(currentQueue, queueSnapshotSaved ? "RESULTS_PERSISTED" : "QUEUE_SAVE_FAILED", queueSnapshotSaved ? (hasFailedItems ? "PARTIAL" : "COMPLETED") : "PARTIAL");
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? `ประมวลผลเสร็จ แต่บันทึก Run สำหรับ Timeline ไม่สำเร็จ: ${error.message}` : "ประมวลผลเสร็จ แต่บันทึก Run สำหรับ Timeline ไม่สำเร็จ");
     }
 
   };
@@ -3997,6 +4034,9 @@ export default function MasterEvidenceWorkspace() {
                 )}
 
                 {/* PHASE 2 EXECUTE BUTTON */}
+                <div className="rounded-md border border-amber-400/25 bg-amber-950/20 px-2.5 py-2 text-[10px] leading-relaxed text-amber-200">
+                  การประมวลผลจะส่งภาพไป Gemini ก่อน และส่งไป OpenTyphoon เฉพาะเมื่อ Gemini ใช้งานไม่ได้; ผล OCR และกรอบสลิปยังเป็นข้อมูลรอตรวจ
+                </div>
                 <button
                   type="button"
                   onClick={(e) => {
@@ -4593,7 +4633,7 @@ export default function MasterEvidenceWorkspace() {
                 )}
                 {reviewCanvasSource.sourceKind === "derived" && (
                   <div data-testid="review-derived-preview" className="rounded border border-fuchsia-300/40 bg-fuchsia-950/40 px-3 py-1 text-[10px] text-fuchsia-100">
-                    ภาพอนุพันธ์ {reviewCanvasSource.stream ? `Stream ${reviewCanvasSource.stream} · ${reviewCanvasSource.variant}` : "Upscayl"} สำหรับช่วยดู/อ่าน · ต้นฉบับยังเก็บแยกเป็นหลักฐาน
+                    ภาพอนุพันธ์ {reviewCanvasSource.stream ? `Stream ${reviewCanvasSource.stream} · ${reviewCanvasSource.variant}` : "สำหรับช่วยดู/อ่าน"} · ต้นฉบับยังเก็บแยกเป็นหลักฐาน
                   </div>
                 )}
                 <canvas
@@ -4869,6 +4909,21 @@ export default function MasterEvidenceWorkspace() {
               LEDGER REVIEW
             </span>
           </div>
+
+          <button
+            type="button"
+            data-testid="timeline-open"
+            onClick={() => setTimelineModalOpen(true)}
+            className="mt-3 flex w-full items-center justify-between rounded-xl border border-cyan-300/35 bg-cyan-950/35 px-3 py-2.5 text-left shadow-sm transition hover:border-cyan-200/60 hover:bg-cyan-900/45 active:translate-y-px"
+          >
+            <span>
+              <span className="block text-sm font-bold text-emerald-300">◷ Timeline</span>
+              <span className="block text-[10px] text-slate-400">เปิดผลและสถานะจาก Run ที่บันทึกไว้</span>
+            </span>
+            <span className="rounded-md border border-emerald-300/25 bg-emerald-400/10 px-2 py-1 font-mono text-[10px] text-emerald-200">
+              {timelineRuns.length} Run
+            </span>
+          </button>
 
           <div className="panel-scroll-body thai-clearance-stack pr-1 flex flex-col gap-3">
             {/* =================================================================
@@ -5352,6 +5407,15 @@ export default function MasterEvidenceWorkspace() {
           <span>VIEW: {centerView}</span>
         </div>
       </footer>
+
+      {timelineModalOpen && (
+        <UnifiedTimelineModal
+          runs={timelineRuns}
+          initialRunId={activeProcessingRunId}
+          onClose={() => setTimelineModalOpen(false)}
+          onOpenSource={openTimelineSource}
+        />
+      )}
 
       {/* =====================================================================
           โมดูลที่ 1: MASTER DOSSIER STITCHER FULL BOOK MODAL

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { NextResponse } from "next/server";
 import { createUpscaledDerivedImage } from "@/utils/upscayl-enhancement.mjs";
+import { pythonPrimaryDerivedImageEnv } from "@/utils/derived-image-engine-policy.mjs";
 
 export const runtime = "nodejs";
 
@@ -35,10 +36,11 @@ export async function POST(request: Request) {
       outputPath,
       scale: scaleValue,
       model,
+      env: pythonPrimaryDerivedImageEnv(process.env),
       timeoutMs: Number(process.env.UPSCAYL_TIMEOUT_MS || 45_000),
     });
     if (result.status !== "success") {
-      return NextResponse.json({ success: false, ...result, message: "Upscayl ยังไม่พร้อม; คงผลเป็น review-only และไม่แก้ต้นฉบับ" }, { status: 200 });
+      return NextResponse.json({ success: false, ...result, message: "การสร้างภาพช่วยอ่านยังไม่พร้อม; คงผลเป็น review-only และไม่แก้ต้นฉบับ" }, { status: 200 });
     }
     const derived = await fs.readFile(outputPath);
     return NextResponse.json({
@@ -49,7 +51,7 @@ export async function POST(request: Request) {
       derivedImage: `data:image/png;base64,${derived.toString("base64")}`,
     }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
-    return NextResponse.json({ success: false, status: "failed", reviewOnly: true, message: error instanceof Error ? error.message.slice(0, 500) : "Upscayl enhancement failed" }, { status: 500 });
+    return NextResponse.json({ success: false, status: "failed", reviewOnly: true, message: error instanceof Error ? error.message.slice(0, 500) : "Derived image enhancement failed" }, { status: 500 });
   } finally {
     if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }

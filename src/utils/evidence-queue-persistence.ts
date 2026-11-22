@@ -6,6 +6,7 @@ const DATABASE_NAME = "digital-evidence-local";
 const DATABASE_VERSION = 1;
 const STORE_NAME = "workspace";
 const SNAPSHOT_KEY = "processed-evidence-queue";
+const TIMELINE_RUN_PREFIX = "timeline-run:";
 type QueueItem = { file: File; previewUrl: string };
 
 export async function encodeEvidenceQueueFiles(snapshot: unknown): Promise<unknown> {
@@ -183,6 +184,68 @@ export async function loadEvidenceQueueSnapshot(): Promise<unknown | null> {
       const request = database.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).get(SNAPSHOT_KEY);
       request.onsuccess = () => resolve(request.result ?? null);
       request.onerror = () => reject(request.error || new Error("อ่านผลสกัดจากเครื่องไม่สำเร็จ"));
+    });
+  } finally {
+    database.close();
+  }
+}
+
+export async function saveEvidenceTimelineRun<T extends { run_id: string }>(run: T): Promise<void> {
+  if (!run || typeof run.run_id !== "string" || !/^run-[a-zA-Z0-9-]{8,100}$/.test(run.run_id)) {
+    throw new TypeError("บันทึก Timeline ไม่สำเร็จ: run_id ไม่ถูกต้อง");
+  }
+  const database = await openWorkspaceDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(STORE_NAME, "readwrite");
+      transaction.objectStore(STORE_NAME).put(run, `${TIMELINE_RUN_PREFIX}${run.run_id}`);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error || new Error("บันทึกประวัติ Timeline ไม่สำเร็จ"));
+      transaction.onabort = () => reject(transaction.error || new Error("การบันทึกประวัติ Timeline ถูกยกเลิก"));
+    });
+  } finally {
+    database.close();
+  }
+}
+
+export async function listEvidenceTimelineRuns<T = unknown>(limit = 30): Promise<T[]> {
+  const safeLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 100)) : 30;
+  const database = await openWorkspaceDatabase();
+  try {
+    return await new Promise((resolve, reject) => {
+      const runs: Array<{ key: string; value: T }> = [];
+      const request = database.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (cursor) {
+          if (typeof cursor.key === "string" && cursor.key.startsWith(TIMELINE_RUN_PREFIX)) {
+            runs.push({ key: cursor.key, value: cursor.value as T });
+          }
+          cursor.continue();
+          return;
+        }
+        runs.sort((a, b) => {
+          const left = (a.value as { updated_at?: string })?.updated_at || "";
+          const right = (b.value as { updated_at?: string })?.updated_at || "";
+          return right.localeCompare(left) || b.key.localeCompare(a.key);
+        });
+        resolve(runs.slice(0, safeLimit).map(({ value }) => value));
+      };
+      request.onerror = () => reject(request.error || new Error("อ่านประวัติ Timeline ไม่สำเร็จ"));
+    });
+  } finally {
+    database.close();
+  }
+}
+
+export async function loadEvidenceTimelineRun<T = unknown>(runId: string): Promise<T | null> {
+  if (!/^run-[a-zA-Z0-9-]{8,100}$/.test(runId)) return null;
+  const database = await openWorkspaceDatabase();
+  try {
+    return await new Promise((resolve, reject) => {
+      const request = database.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).get(`${TIMELINE_RUN_PREFIX}${runId}`);
+      request.onsuccess = () => resolve((request.result as T | undefined) ?? null);
+      request.onerror = () => reject(request.error || new Error("อ่านผล Timeline ไม่สำเร็จ"));
     });
   } finally {
     database.close();

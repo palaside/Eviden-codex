@@ -1,0 +1,98 @@
+{
+  "schema_version": "digital-evidence.dossier.v1",
+  "generated_at": "2026-11-19T00:00:00Z",
+  "case_id": "SYNTHETIC-CASE-001",
+  "counts": [
+    {
+      "event_id": "synthetic-person-a-event-1",
+      "person": "บุคคล ก (ข้อมูลจำลอง)",
+      "count_no": "เหตุการณ์ที่ ๑",
+      "count_title": "ข้อความขอยืมเงินและภาพสลิปที่ต้องตรวจจับคู่",
+      "ref": "mock-chat-01.png",
+      "chat": "ขอยืม 2,000 บาท เดี๋ยวคืน",
+      "chat_status": "unverified",
+      "analysis": "ควรตรวจว่าข้อความนี้เกี่ยวกับรายการโอนเดียวกันหรือไม่",
+      "datetime": "12 ม.ค. 2568",
+      "datetime_precision": "day",
+      "amount": "2,000.00 บาท",
+      "amount_value_baht": null,
+      "amount_status": "review_required",
+      "slip": "มีภาพคล้ายสลิป; รายละเอียดยังไม่ยืนยัน",
+      "codex_laws": [],
+      "smoking_gun": "ข้อความระบุยอด 2,000 บาท; ยังต้องเทียบสลิป",
+      "counter": "ตรวจรายการเดินบัญชีและข้อความก่อน-หลังเหตุการณ์",
+      "court_action": "ทนายพิจารณาว่าควรขอเอกสารใดเพิ่ม",
+      "source_refs": [
+        {
+          "kind": "chat",
+          "file_name": "mock-chat-01.png",
+          "sha256": null,
+          "page_number": 1,
+          "bounds": null,
+          "status": "unverified"
+        }
+      ],
+      "img_p1": "mock-evidence-01.png",
+      "has_p2": true,
+      "img_p2": "mock-evidence-01-p2.png",
+      "p2_desc": "ภาพประกอบต่อเนื่องที่ยังรอตรวจ"
+    },
+    {
+      "event_id": "synthetic-person-b-event-1",
+      "person": "บุคคล ข (ข้อมูลจำลอง)",
+      "count_no": "เหตุการณ์ที่ ๑",
+      "count_title": "ภาพโอนเงินที่อ่านยอดไม่ได้",
+      "ref": "mock-slip-02.png",
+      "chat": null,
+      "chat_status": "unavailable",
+      "analysis": null,
+      "datetime": null,
+      "datetime_precision": "unknown",
+      "amount": "ตามยอดสลิป (ยังอ่านไม่ได้)",
+      "amount_value_baht": null,
+      "amount_status": "unknown",
+      "slip": "ภาพจำลองรอตรวจ",
+      "codex_laws": [],
+      "smoking_gun": null,
+      "counter": null,
+      "court_action": null,
+      "source_refs": [
+        {
+          "kind": "slip",
+          "file_name": "mock-slip-02.png",
+          "sha256": null,
+          "page_number": null,
+          "bounds": null,
+          "status": "missing"
+        }
+      ],
+      "img_p1": null,
+      "has_p2": false
+    }
+  ],
+  "dashboard_url": null,
+  "master_strip_svg": null,
+  "pages": [
+    {
+      "page_no": 1,
+      "event_id": "synthetic-person-a-event-1",
+      "part": 1,
+      "responsive_html": "mock-count-01.html",
+      "vector_svg": "mock-count-01.svg"
+    },
+    {
+      "page_no": 2,
+      "event_id": "synthetic-person-a-event-1",
+      "part": 2,
+      "responsive_html": "mock-count-01-p2.html",
+      "vector_svg": "mock-count-01-p2.svg"
+    },
+    {
+      "page_no": 3,
+      "event_id": "synthetic-person-b-event-1",
+      "part": 1,
+      "responsive_html": "mock-count-02.html",
+      "vector_svg": "mock-count-02.svg"
+    }
+  ]
+}

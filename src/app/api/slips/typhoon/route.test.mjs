@@ -54,10 +54,11 @@ const validSlip = {
   warnings: [],
 };
 
-function makeRequest({ consentHeader = "confirmed", consentField = "confirmed", mimeType = "image/png" } = {}) {
+function makeRequest({ consentHeader = "confirmed", consentField = "confirmed", mimeType = "image/png", mode } = {}) {
   const form = new FormData();
   form.set("file", new File([new Uint8Array([137, 80, 78, 71])], "evidence.png", { type: mimeType }));
   if (consentField) form.set("externalOcrConsent", consentField);
+  if (mode) form.set("mode", mode);
   return new Request("http://localhost/api/slips/typhoon", {
     method: "POST",
     headers: consentHeader ? { "x-evidence-upload-consent": consentHeader } : {},
@@ -77,6 +78,31 @@ test("rejects unconsented and unsupported uploads before making a remote request
     const unsupported = await POST(makeRequest({ mimeType: "application/pdf" }));
     assert.equal(unsupported.status, 400);
     assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.TYPHOON_API_KEY;
+    else process.env.TYPHOON_API_KEY = originalKey;
+  }
+});
+
+test("returns validated slip boxes and chat OCR coordinates in detect mode", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.TYPHOON_API_KEY;
+  const providerResult = {
+    slips: [{ bbox_1000: [100, 100, 800, 900], visual_cues: ["สลิปโอนเงิน"], data: validSlip }],
+    chat_lines: [{ text: "เดี๋ยวโอนคืน", bbox_1000: [20, 100, 45, 700], confidence: 0.88 }],
+  };
+  globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(providerResult) } }] }));
+  process.env.TYPHOON_API_KEY = "test-key";
+  try {
+    const response = await POST(makeRequest({ mode: "detect" }));
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(body.success, true);
+    assert.deepEqual(body.candidates[0].bbox_1000, [100, 100, 800, 900]);
+    assert.equal(body.chat_lines[0].text, "เดี๋ยวโอนคืน");
+    assert.deepEqual(body.chat_lines[0].bbox_1000, [20, 100, 45, 700]);
+    assert.equal(body.metadata.model, "typhoon-ocr");
   } finally {
     globalThis.fetch = originalFetch;
     if (originalKey === undefined) delete process.env.TYPHOON_API_KEY;

@@ -12,6 +12,11 @@ const SlipDetectionSchema = z.object({
     visual_cues: z.array(z.string()).min(1),
     data: SlipExtractionSchema,
   })).max(20),
+  chat_lines: z.array(z.object({
+    text: z.string().min(1),
+    bbox_1000: z.tuple([z.number().min(0).max(1000), z.number().min(0).max(1000), z.number().min(0).max(1000), z.number().min(0).max(1000)]),
+    confidence: z.number().min(0).max(1),
+  })).max(1000).default([]),
 });
 
 const FieldBundleSchema = z.object({
@@ -25,9 +30,10 @@ const FieldBundleSchema = z.object({
   review_status: z.literal("review_required"),
 });
 
-const SLIP_DETECTION_PROMPT = `ตรวจภาพนี้เพื่อหาสลิปโอนเงินธนาคารที่มองเห็นจริง โดยเฉพาะภาพแชทที่อาจมีสลิปแทรกอยู่
-คืน JSON เท่านั้น: {"slips":[{"bbox_1000":[ymin,xmin,ymax,xmax],"visual_cues":["ข้อความหรือองค์ประกอบที่เห็นบนสลิป"],"data":{...}}]}
+const SLIP_DETECTION_PROMPT = `ตรวจภาพนี้เพื่ออ่านข้อความในแชทและหาสลิปโอนเงินธนาคารที่มองเห็นจริง
+คืน JSON เท่านั้น: {"slips":[{"bbox_1000":[ymin,xmin,ymax,xmax],"visual_cues":["ข้อความหรือองค์ประกอบที่เห็นบนสลิป"],"data":{...}}],"chat_lines":[{"text":"ข้อความที่เห็นจริงนอกสลิป","bbox_1000":[ymin,xmin,ymax,xmax],"confidence":0.0}]}
 พิกัด bbox_1000 เป็นขอบสลิปทั้งใบในภาพต้นฉบับ สเกล 0-1000 และเรียง [บน,ซ้าย,ล่าง,ขวา] ไม่ใช่กรอบ QR หรือข้อความแชท
+chat_lines ต้องไม่เอาข้อความที่อยู่ภายในกรอบสลิปมาปน ใช้พิกัดบรรทัดข้อความเทียบกับภาพที่ส่งมา หากเป็นภาพสลิปเดี่ยวให้คืน chat_lines ว่าง
 data ใช้โครงสร้างเดียวกับตัวอย่างต่อไปนี้ (ครบทุก field):
 __SCHEMA__
 ข้อความคุยเรื่องเงินอย่างเดียวไม่ใช่สลิป ถ้าไม่เห็นสลิปจริงให้คืน {"slips":[]}
@@ -104,11 +110,13 @@ export async function POST(request: Request) {
     let mimeType = "image/png";
     let fileName = "slip_evidence.png";
     let detectSlips = false;
+    let externalOcrConsent: FormDataEntryValue | string | null = null;
     let fieldBundle: { slipId: string; fields: Array<{ field: string; cropDataUrl: string }> } | null = null;
 
     if (contentType.includes("multipart/form-data")) {
       const formData = await request.formData();
       detectSlips = formData.get("mode") === "detect";
+      externalOcrConsent = formData.get("externalOcrConsent");
       const file = formData.get("file") as File | null;
 
       if (!file) {
@@ -129,6 +137,7 @@ export async function POST(request: Request) {
         mimeType?: string;
         fileName?: string;
         mode?: string;
+        externalOcrConsent?: string;
         slipId?: string;
         fields?: Array<{ field: string; cropDataUrl: string }>;
       };
@@ -149,6 +158,11 @@ export async function POST(request: Request) {
       mimeType = jsonBody.mimeType || "image/png";
       if (jsonBody.fileName) fileName = jsonBody.fileName;
       detectSlips = jsonBody.mode === "detect";
+      externalOcrConsent = jsonBody.externalOcrConsent || null;
+    }
+
+    if (detectSlips && (request.headers.get("x-evidence-upload-consent") !== "confirmed" || externalOcrConsent !== "confirmed")) {
+      return NextResponse.json({ success: false, message: "ต้องยืนยันการส่งภาพไปประมวลผล OCR ภายนอกก่อน" }, { status: 400 });
     }
 
     // Forensic Checksum: SHA-256 calculation
@@ -286,7 +300,7 @@ export async function POST(request: Request) {
     };
     if (detectSlips) {
       const detections = SlipDetectionSchema.parse(parsedJson);
-      return NextResponse.json({ success: true, candidates: detections.slips, metadata });
+      return NextResponse.json({ success: true, candidates: detections.slips, chat_lines: detections.chat_lines, metadata });
     }
     const slip: SlipExtraction = SlipExtractionSchema.parse(parsedJson);
     return NextResponse.json({
