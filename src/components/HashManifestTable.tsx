@@ -80,10 +80,10 @@ export default function HashManifestTable({
                       </span>
                     </td>
                     <td className="p-1.5 text-right font-mono text-slate-600 text-[10px]">
-                      {item.size_bytes.toLocaleString()}
+                      {item.size_bytes == null ? "ไม่พบขนาดใน Run" : item.size_bytes.toLocaleString()}
                     </td>
                     <td className="p-1.5 font-mono text-[8.5px] text-sky-800 break-all leading-tight">
-                      {item.sha256}
+                      {item.sha256 || "ไม่พบ SHA-256 ใน Run"}
                     </td>
                   </tr>
                 ))

@@ -46,11 +46,11 @@ export default function ExecutiveSummarySheet({ evidence, caseNumber, suspectNam
         {/* 3 Core Metric KPI Blocks */}
         <div className="grid grid-cols-3 gap-3 my-4">
           <div className="p-3.5 bg-emerald-50 border border-emerald-300 rounded text-center">
-            <div className="text-xs text-emerald-800 font-semibold">ยอดรวมหลังตรวจรายการซ้ำ (Net Total)</div>
+            <div className="text-xs text-emerald-800 font-semibold">ยอดรวมรายการที่ยืนยันใน Run</div>
             <div className="font-mono text-2xl font-bold text-emerald-700 mt-1">
               ฿ {evidence.totalNetLoss.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
             </div>
-            <div className="text-[10px] text-emerald-600 mt-0.5">คำนวณจากรายการที่ผู้ใช้ยืนยัน โดยไม่ตัดจากสัญญาณซ้ำอัตโนมัติ</div>
+            <div className="text-[10px] text-emerald-600 mt-0.5">รวมตามรายการยืนยันใน Run นี้ · ยังไม่หัก Ref ID ที่พบซ้ำ</div>
           </div>
 
           <div className="p-3.5 bg-sky-50 border border-sky-300 rounded text-center">

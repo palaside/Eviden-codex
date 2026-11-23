@@ -31,6 +31,13 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "จำนวนไฟล์ต้นฉบับไม่ตรงกับรายการหลักฐาน" }, { status: 400 });
     }
     const caseNumber = typeof payload.caseNumber === "string" ? payload.caseNumber : "Evidence";
+    const runId = typeof payload.runId === "string" ? payload.runId : null;
+    const pythonAgentPipeline = payload.pythonAgentPipeline && typeof payload.pythonAgentPipeline === "object"
+      ? payload.pythonAgentPipeline as Record<string, unknown>
+      : null;
+    const skillHooks = payload.skillHooks && typeof payload.skillHooks === "object"
+      ? payload.skillHooks as Record<string, unknown>
+      : null;
     const stem = safeFileStem(caseNumber);
     const rarExe = process.env.WINRAR_RAR_EXE || "C:\\Program Files\\WinRAR\\Rar.exe";
     await fs.access(rarExe);
@@ -55,6 +62,9 @@ export async function POST(request: Request) {
       [
         "DIGITAL EVIDENCE - แพ็กเกจส่งออก",
         `เลขอ้างอิง: ${caseNumber}`,
+        `Run ID: ${runId || "ไม่มี Run ID"}`,
+        `Python Agent pipeline: ${pythonAgentPipeline?.status || "ไม่มีผลจาก Agent"}`,
+        `Skill Hooks: ${skillHooks?.status || "ไม่มีผลจาก Skill Hooks"} · ${Number(skillHooks?.invocationCount || 0)} รายการ · Trigger ${skillHooks?.trigger || "NOT_FOUND"}`,
         "ไฟล์ภายใน: PDF ฉบับเต็ม, ไฟล์หลักฐานต้นฉบับ, manifest ตรวจสอบ SHA-256 และ README",
         password
           ? "ใช้รหัสส่งออกเดียวกันเพื่อแตกแพ็กเกจและเปิดรายงาน PDF"
@@ -84,8 +94,20 @@ export async function POST(request: Request) {
     }
     const packageManifest = {
       caseNumber,
+      runId,
       generatedAt: new Date().toISOString(),
       passwordProtected: Boolean(password),
+      pythonAgentPipeline: pythonAgentPipeline ? {
+        status: pythonAgentPipeline.status,
+        stages: Array.isArray(pythonAgentPipeline.stages) ? pythonAgentPipeline.stages : [],
+      } : null,
+      skillHooks: skillHooks ? {
+        runId: skillHooks.runId,
+        trigger: skillHooks.trigger,
+        status: skillHooks.status,
+        invocationCount: skillHooks.invocationCount,
+        invocations: Array.isArray(skillHooks.invocations) ? skillHooks.invocations : [],
+      } : null,
       sourceManifestEntries: Array.isArray(payload.manifestEntries) ? payload.manifestEntries : [],
       packagedFiles: await Promise.all(packagedFiles.map(async (file) => ({
         fileName: file.fileName,

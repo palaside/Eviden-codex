@@ -12,3 +12,13 @@ export async function classifyUniqueEvidenceItems(items, detectImageType, select
       return [item.id, selectedMode ? { ...detected, category: selectedMode } : detected];
     }));
 }
+
+export function getModeProcessingNotice(mode) {
+  if (mode === "CHAT") {
+    return "โหมดแชท: ระบบอ่านข้อความและตรวจหาสลิปในภาพด้วย Gemini; หาก Gemini ใช้ไม่ได้จะลอง OpenTyphoon typhoon-ocr · ผลสกัดเป็นรายการรอตรวจ";
+  }
+  if (mode === "SLIP") {
+    return "โหมดสลิป: ระบบอ่านเฉพาะสลิปที่อัปโหลดด้วย Gemini; หาก Gemini ใช้ไม่ได้จะลอง OpenTyphoon typhoon-ocr · ผลสกัดเป็นรายการรอตรวจ";
+  }
+  throw new TypeError("Evidence mode must be CHAT or SLIP.");
+}

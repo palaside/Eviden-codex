@@ -27,6 +27,13 @@ try {
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
   page = await context.newPage();
   page.setDefaultTimeout(30_000);
+  if (process.env.E2E_BLOCK_TYPHOON === "1") {
+    await page.route("**/api/slips/typhoon", async (route) => route.fulfill({
+      status: 403,
+      contentType: "application/json",
+      body: JSON.stringify({ success: false, message: "Typhoon blocked by this E2E authorization scope" }),
+    }));
+  }
   page.on("pageerror", (error) => browserErrors.push(error.message));
   page.on("response", async (response) => {
     let pathname;
@@ -78,7 +85,9 @@ try {
   assert.ok(persistedRun, "The Run must persist in app IndexedDB.");
   const contract = validateEvidenceTimelineRun(persistedRun);
   assert.deepEqual(contract, { ok: true, errors: [] });
-  assert.equal(persistedRun.status, "COMPLETED");
+  const hasFailedOcrCall = providerCalls.some((call) => call.endpoint === "/api/slips/extract" && (!call.success || call.status >= 400));
+  assert.equal(persistedRun.status, hasFailedOcrCall ? "PARTIAL" : "COMPLETED",
+    "Timeline must expose a partial run when any OCR page failed.");
   assert.equal(persistedRun.summary.source_count, 2);
   assert.equal(persistedRun.summary.duplicate_count, 1);
   assert.equal(persistedRun.summary.transaction_count, 1);

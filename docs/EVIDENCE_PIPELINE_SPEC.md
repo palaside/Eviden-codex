@@ -16,7 +16,7 @@
 
 ## เส้นทางที่รันได้ในโปรเจกต์ต้นทาง
 
-ใช้ `scripts/export-vector-evidence-contract.py` โดยระบุ `--counts`, `--source-root`, `--artifact-root`, `--case-id` และ `--output` เพื่อสร้าง manifest JSON จากข้อมูลจริงแบบอ่านอย่างเดียว ตัวส่งออกอ่าน assignment `counts` ด้วย AST จึงไม่สั่งสร้าง PDF จาก side effect ของการ import และบันทึก SHA-256 ของไฟล์ต้นฉบับที่พบ จากนั้นตัวสร้างรายงาน `generate_responsive_suite.py` ใน `D:\Project\ชวกม.2\VECTOR_EVIDENCE_REVIEW_SITE` รับพาธ JSON ผ่าน `VECTOR_MANIFEST_PATH` เพื่อสร้าง dashboard/HTML/SVG ในไซต์แยก. ตัวสร้างยังต้องใช้ Python และ Pillow **เฉพาะฝั่งผลิตรายงาน**; ฝั่งแอปหลักยังไม่ได้ติดตั้งหรือเชื่อมตัวอ่าน manifest.
+ใช้ `scripts/export-vector-evidence-contract.py` โดยระบุ `--counts`, `--source-root`, `--artifact-root`, `--case-id` และ `--output` เพื่อสร้าง manifest JSON จากข้อมูลจริงแบบอ่านอย่างเดียว ตัวส่งออกอ่าน assignment `counts` ด้วย AST จึงไม่สั่งสร้าง PDF จาก side effect ของการ import และบันทึก SHA-256 ของไฟล์ต้นฉบับที่พบ จากนั้นตัวสร้างรายงาน `generate_responsive_suite.py` ใน `[external-tools-root]\VECTOR_EVIDENCE_REVIEW_SITE` รับพาธ JSON ผ่าน `VECTOR_MANIFEST_PATH` เพื่อสร้าง dashboard/HTML/SVG ในไซต์แยก. ตัวสร้างยังต้องใช้ Python และ Pillow **เฉพาะฝั่งผลิตรายงาน**; ฝั่งแอปหลักยังไม่ได้ติดตั้งหรือเชื่อมตัวอ่าน manifest.
 
 ห้ามนำ manifest ของคดีจริงเข้า Git หรือโฟลเดอร์ที่เว็บเสิร์ฟโดยไม่ตรวจสิทธิ์เข้าถึง เพราะมีชื่อบุคคล ข้อความแชท และแฮชหลักฐาน. ไฟล์ภาพต้นฉบับไม่ได้ถูกคัดลอกเข้าโฟลเดอร์เว็บในขั้นนี้; รายงานแสดงชื่อไฟล์และ SHA-256 แต่ปุ่มเปิดต้นฉบับพร้อมพิกัดยังไม่พร้อม เนื่องจากข้อมูลเดิมไม่มีพิกัดและยังไม่มีช่องทางดูไฟล์ต้นฉบับที่ควบคุมการเข้าถึง.
 
@@ -26,7 +26,7 @@
 
 ## การแยก URL
 
-URL เดิม `http://127.0.0.1:5500/EDOK_NUI/VECTOR_EVIDENCE/VECTOR_EVIDENCE_DASHBOARD.html` ถูกคืนจากสำเนาเดิมครบ 82 ไฟล์และตรวจ SHA-256 ตรงทุกไฟล์ พร้อมคืนตัวสร้างรายงานเดิม. รายงานฉบับทบทวนอยู่ที่ `http://127.0.0.1:5501/EDOK_NUI/VECTOR_EVIDENCE/VECTOR_EVIDENCE_DASHBOARD.html` ภายใต้ `D:\Project\ชวกม.2\VECTOR_EVIDENCE_REVIEW_SITE` และใช้เซิร์ฟเวอร์เฉพาะเครื่องแยกต่างหาก.
+URL เดิม `http://127.0.0.1:5500/EDOK_NUI/VECTOR_EVIDENCE/VECTOR_EVIDENCE_DASHBOARD.html` ถูกคืนจากสำเนาเดิมครบ 82 ไฟล์และตรวจ SHA-256 ตรงทุกไฟล์ พร้อมคืนตัวสร้างรายงานเดิม. รายงานฉบับทบทวนอยู่ที่ `http://127.0.0.1:5501/EDOK_NUI/VECTOR_EVIDENCE/VECTOR_EVIDENCE_DASHBOARD.html` ภายใต้ `[external-tools-root]\VECTOR_EVIDENCE_REVIEW_SITE` และใช้เซิร์ฟเวอร์เฉพาะเครื่องแยกต่างหาก.
 
 ## ขอบเขตของชุดแนะนำตัว
 
@@ -34,3 +34,12 @@ URL เดิม `http://127.0.0.1:5500/EDOK_NUI/VECTOR_EVIDENCE/VECTOR_EVIDENCE
 - `docs/fixtures/mock-evidence.json` เป็นข้อมูลจำลองเท่านั้น ใช้ลองออกแบบตัวอ่าน JSON และ UI; ไม่ใช่หลักฐานคดีจริง.
 - `dashboard_url`, `master_strip_svg` และ `pages` เป็น artifact references ไม่รับรองว่าไฟล์มีอยู่หรือเปิดได้ จนกว่าจะตรวจปลายทางจริง.
 - ป้าย `CODEX CERTIFIED`, `CERTIFIED COURT EVIDENCE`, หรือการอ้างมาตรฐานใด ๆ ไม่ได้ตามมาจาก contract นี้.
+
+## ขอบเขต Runtime: แอปหลักและ External Forensic Audit Suite
+
+- **แอปหลักปัจจุบัน:** Digital Evidence ใช้ Next.js/React/TypeScript สำหรับ flow ที่อยู่ใน checkout ของแอป เช่น รับไฟล์ ประมวลผล และแสดงผลใน UI ตามโค้ดที่มีจริง
+- **ชุดภายนอก:** Agent 1 คือฐานข้อมูล `evidence_vault.jsonl`; Agent 2–6 คือสคริปต์ Python แยกตามข้อมูลที่ผู้ใช้ยืนยัน รายละเอียดพาธและผลตรวจอยู่ในเอกสาร Unified Evidence Pipeline Design
+- **สถานะการเชื่อม:** ใน checkout นี้ยังไม่พบ entry point/adapter ที่เรียก Vault หรือ Agent 2–6 จาก runtime ของแอป เอกสาร unified pipeline เป็นแบบแปลนการเชื่อมในอนาคต ไม่ใช่หลักฐานว่าประมวลผลร่วมกันแล้ว
+- **การใช้ผลระหว่างระบบ:** จนกว่าจะสร้างและตรวจเส้นทางเชื่อมจริง ผลจากชุดเครื่องมือภายนอกต้องถือเป็น artifact แยกที่ผู้ใช้นำเข้าหรือส่งต่อเอง ห้ามนับว่าเป็นผลของ run ในแอปโดยอัตโนมัติ
+- **ข้อจำกัดของการตรวจ:** ข้อสรุปนี้จำกัดอยู่ที่ checkout และเส้นทางโค้ดที่ตรวจ ไม่ได้ยืนยันว่าไม่มีสคริปต์ Agent อยู่ในโปรเจกต์หรือโฟลเดอร์ภายนอก
+- **ความหมายของชื่อ:** “External Forensic Audit Suite” เป็นคำอธิบายบทบาทของชุดเครื่องมือ ไม่ได้อ้างว่าเป็นผู้ตรวจอิสระ ได้รับการรับรอง ISO/IEC 27037 หรือเป็นผู้ตัดสินข้อกฎหมาย

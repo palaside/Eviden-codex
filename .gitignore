@@ -40,3 +40,8 @@ test_images/
 *.tmp
 .tempmediaStorage/
 .user_uploaded/
+/build-*/
+/artifacts/
+/docs/testing/
+/public/MASTER_SSOT_STITCH_VIEWER_TEST/
+/tsconfig.tsbuildinfo

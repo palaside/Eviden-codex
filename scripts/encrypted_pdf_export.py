@@ -122,6 +122,9 @@ def build_pdf(input_path, temp_pdf_path):
     manifest = payload.get("manifestEntries") or []
     staged_items = payload.get("stagedItems") or []
     slip_records = payload.get("slipRecords") or []
+    run_id = clean_text(payload.get("runId"))
+    python_pipeline = payload.get("pythonAgentPipeline") or {}
+    skill_hooks = payload.get("skillHooks") or {}
     cover = payload.get("coverData") or {}
     try:
         slip_count = int(evidence.get("slipCount") or 0)
@@ -147,10 +150,61 @@ def build_pdf(input_path, temp_pdf_path):
         PageBreak(),
         Paragraph("สรุปข้อมูล", styles["ThaiTitle"]),
         Paragraph(f"เลขอ้างอิง: {case_number}", styles["ThaiBody"]),
+        Paragraph(f"Run ID: {run_id}", styles["ThaiSmall"]),
         Paragraph(f"สร้างเมื่อ: {clean_text(payload.get('generatedAt'))}", styles["ThaiSmall"]),
         Paragraph("สถานะรหัสผ่าน: " + ("ตั้งรหัสสำหรับเปิดเอกสารแล้ว" if export_password_set else "ไม่ได้ตั้งรหัสผ่าน"), styles["ThaiSmall"]),
         Spacer(1, 8),
     ]
+
+    if python_pipeline:
+        agent_rows = [["Python Agent", "สถานะ", "Run ID"]]
+        for stage in python_pipeline.get("stages") or []:
+            agent_rows.append([
+                clean_text(stage.get("name") or stage.get("agent_id")),
+                clean_text(stage.get("status")),
+                clean_text(stage.get("run_id") or run_id),
+            ])
+        if len(agent_rows) == 1:
+            agent_rows.append(["ไม่พบรายการขั้นตอน", clean_text(python_pipeline.get("status")), run_id])
+        agent_table = Table(agent_rows, colWidths=[60 * mm, 35 * mm, 65 * mm], repeatRows=1)
+        agent_table.setStyle(TableStyle([
+            ("FONTNAME", (0, 0), (-1, -1), font_name),
+            ("FONTSIZE", (0, 0), (-1, -1), 7.5),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e0f2fe")),
+            ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#cbd5e1")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ]))
+        story.extend([
+            Paragraph("สถานะ Python Agent ที่ผูกกับ Run นี้", styles["ThaiBody"]),
+            agent_table,
+            Spacer(1, 8),
+        ])
+
+    if skill_hooks:
+        hook_rows = [["Skill Hook", "สถานะ", "Trigger", "Output ID", "จำนวนแหล่งอ้างอิง"]]
+        for hook in skill_hooks.get("invocations") or []:
+            hook_rows.append([
+                clean_text(hook.get("skill_id")),
+                clean_text(hook.get("status")),
+                clean_text(hook.get("trigger")),
+                clean_text(hook.get("output_id")),
+                str(len(hook.get("evidence_ids") or [])),
+            ])
+        if len(hook_rows) == 1:
+            hook_rows.append(["ไม่พบรายการ Hook", clean_text(skill_hooks.get("status")), clean_text(skill_hooks.get("trigger")), "", "0"])
+        hook_table = Table(hook_rows, colWidths=[42 * mm, 22 * mm, 38 * mm, 48 * mm, 20 * mm], repeatRows=1)
+        hook_table.setStyle(TableStyle([
+            ("FONTNAME", (0, 0), (-1, -1), font_name),
+            ("FONTSIZE", (0, 0), (-1, -1), 6.5),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#ede9fe")),
+            ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#cbd5e1")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ]))
+        story.extend([
+            Paragraph(f"สถานะ Skill Hooks · Run {clean_text(skill_hooks.get('runId') or run_id)} · {clean_text(skill_hooks.get('status'))}", styles["ThaiBody"]),
+            hook_table,
+            Spacer(1, 8),
+        ])
 
     if has_financial_evidence:
         story.append(Paragraph("สรุปตัวเลขหลัก", styles["ThaiBody"]))

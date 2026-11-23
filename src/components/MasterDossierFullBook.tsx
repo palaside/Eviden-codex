@@ -27,14 +27,32 @@ export interface StagedItemForBook {
   embeddedSlips?: EmbeddedSlipRecord[];
 }
 
+export interface RunEventForBook {
+  event_id: string;
+  kind: string;
+  review_status?: string;
+  status: string;
+  occurred_at?: string | null;
+  fields?: Record<string, { value: string | null; status: string }>;
+  source: {
+    file_name: string;
+    sha256: string | null;
+    page_number: number | null;
+    bounds: { x: number; y: number; width: number; height: number } | null;
+    source_kind?: string;
+  };
+}
+
 interface Props {
   coverData: CourtCoverSheetData;
   evidenceState: ForensicEvidenceState;
   extractedSlip: SlipExtraction | null;
   previewImage: string | null;
   stagedItems?: StagedItemForBook[];
+  runEvents?: RunEventForBook[];
   manifestEntries: HashManifestEntry[];
   caseNumber: string;
+  runId?: string | null;
   suspectName?: string;
   investigatorName?: string;
   investigatorPosition?: string;
@@ -49,8 +67,10 @@ export default function MasterDossierFullBook({
   extractedSlip,
   previewImage,
   stagedItems = [],
+  runEvents,
   manifestEntries,
   caseNumber,
+  runId,
   suspectName,
   investigatorName = "พ.ต.ท. สมศักดิ์ นิติการ",
   investigatorPosition = "สารวัตรสอบสวน (กลุ่มงานพิสูจน์หลักฐานดิจิทัล)",
@@ -62,7 +82,7 @@ export default function MasterDossierFullBook({
   const dossierPageForItem = (itemIndex: number) => 4 + stagedItems.slice(0, itemIndex).reduce(
     (count, earlier) => count + (earlier.category === "CHAT" ? earlier.chatSlices?.length || 1 : 1), 0,
   );
-  const ledgerRows: Array<Record<string, string | number>> = stagedItems.flatMap((item, itemIndex) => item.category === "CHAT"
+  const queueLedgerRows: Array<Record<string, string | number>> = stagedItems.flatMap((item, itemIndex) => item.category === "CHAT"
     ? (item.embeddedSlips || []).map((record) => ({
         seq: 0,
         chatPage: `${record.chatPageNumber}/${record.chatPageCount}`,
@@ -96,7 +116,7 @@ export default function MasterDossierFullBook({
         status: item.isConfirmed ? "ผู้ใช้ยืนยัน" : "รอตรวจและยืนยัน",
       }] : []);
   if (!stagedItems.length && extractedSlip) {
-    ledgerRows.push({
+    queueLedgerRows.push({
       seq: 1, chatPage: "-", dossierPage: "-", source: "หลักฐานที่เลือก",
       dateTime: [extractedSlip.transaction.date, extractedSlip.transaction.time].filter(Boolean).join(" ") || "ต้องตรวจ",
       bank: [extractedSlip.sender.bank, extractedSlip.receiver.bank].filter(Boolean).join(" → ") || extractedSlip.bank.name || "ต้องตรวจ",
@@ -107,6 +127,30 @@ export default function MasterDossierFullBook({
       status: "รอตรวจและยืนยัน",
     });
   }
+  const ledgerRows: Array<Record<string, string | number>> = runEvents
+    ? runEvents.filter((event) => event.kind === "TRANSACTION_CANDIDATE").map((event, index) => {
+        const fields = event.fields || {};
+        const get = (key: string) => fields[key]?.value || "ต้องตรวจ";
+        const amountValue = fields.amount?.value;
+        const amountNumber = amountValue == null ? null : Number(amountValue);
+        const bounds = event.source.bounds;
+        return {
+          seq: index + 1,
+          chatPage: event.source.source_kind === "EMBEDDED_SLIP_IN_CHAT" ? event.source.page_number || "ต้องตรวจ" : "-",
+          dossierPage: event.source.page_number || "ต้องตรวจ",
+          source: `${event.source.file_name}${bounds ? ` · ${bounds.x},${bounds.y}` : ""}`,
+          dateTime: [fields.date?.value, fields.time?.value].filter(Boolean).join(" ") || "ต้องตรวจ",
+          bank: [fields.sender_bank?.value, fields.receiver_bank?.value].filter(Boolean).join(" → ") || "ต้องตรวจ",
+          senderAccount: get("sender_account"),
+          senderName: get("sender_name"),
+          amount: amountNumber != null && Number.isFinite(amountNumber) ? amountNumber.toLocaleString("th-TH", { minimumFractionDigits: 2 }) : "ต้องตรวจ",
+          receiverAccount: get("receiver_account"),
+          receiverName: get("receiver_name"),
+          reference: get("reference_no"),
+          status: event.review_status === "CONFIRMED" ? "ผู้ใช้ยืนยัน" : "รอตรวจและยืนยัน",
+        };
+      })
+    : queueLedgerRows;
   const [visibleCols, setVisibleCols] = React.useState<Record<string, boolean>>(() => {
     const defaults: Record<string, boolean> = {};
     ledgerColumns.forEach(col => { defaults[col.key] = true; });
@@ -208,7 +252,7 @@ export default function MasterDossierFullBook({
               DIGITAL EVIDENCE — แฟ้มพยานหลักฐาน ({totalPages} หน้า)
             </h2>
             <p className="text-[11px] text-slate-400 font-mono">
-              เอกสารประกอบการตรวจสอบเบื้องต้น · {totalPages} หน้า
+              Run {runId || "ไม่มี Run"} · เอกสารประกอบการตรวจสอบเบื้องต้น · {totalPages} หน้า
             </p>
           </div>
         </div>
@@ -243,6 +287,9 @@ export default function MasterDossierFullBook({
 
       {/* Dossier Pages Scroll Container (Zero Blank Screen) */}
       <div className="flex-1 overflow-y-auto p-8 flex flex-col items-center gap-10 print:p-0 print:gap-0">
+        {manifestEntries.length > stagedItems.length && <div role="status" className="w-full max-w-[850px] rounded border border-amber-400/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-100 print:hidden">
+          Run {runId || "ไม่ระบุ"}: พบต้นทางใน Run {manifestEntries.length} ไฟล์ แต่มีไฟล์ภาพที่เปิดได้จากคิวเดียวกัน {stagedItems.length} ไฟล์ รายการที่ไม่มีต้นฉบับในคิวจะไม่ดึงภาพจาก Run อื่นมาแทน
+        </div>}
         {/* ===================================================================
             ลำดับที่ 1 (แผ่นแรก): หน้าปกแฟ้มหลักฐาน (PAGE : 1 / totalPages)
             =================================================================== */}
@@ -329,7 +376,7 @@ export default function MasterDossierFullBook({
             </div>
 
             <div className="mt-4 p-3 bg-slate-50 border border-slate-200 rounded flex justify-between items-center text-xs font-semibold">
-              <span>ยอดรวมหลังตรวจรายการซ้ำ (Net Reconciled Total):</span>
+              <span>ยอดรวมรายการที่ยืนยันใน Run (ยังไม่หัก Ref ID ซ้ำ):</span>
               <span className="font-mono text-base font-bold text-emerald-700">
                 ฿ {evidenceState.totalNetLoss.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
               </span>

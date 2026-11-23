@@ -345,9 +345,10 @@ import { buildPixelDuplicateWarnings, buildUniquePixelJobPlan, expandUniquePixel
 import { buildQrDecoderDiagnostics } from "@/utils/qr-decoder-fallback.mjs";
 import { buildProcessingWarningEntries } from "@/utils/processing-warning-entries.mjs";
 import { clearEvidenceQueueSnapshot, EXTRACTION_VERSION, listEvidenceTimelineRuns, loadEvidenceQueueSnapshot, restoreEvidenceQueueSnapshot, saveEvidenceQueueSnapshot, saveEvidenceTimelineRun, serializeEvidenceQueueSnapshot } from "@/utils/evidence-queue-persistence";
-import { createEvidenceTimelineRun, validateEvidenceTimelineRun } from "@/utils/evidence-timeline-run.mjs";
+import { createEvidenceTimelineRun, resolveEvidenceTimelineFinalStatus, validateEvidenceTimelineRun } from "@/utils/evidence-timeline-run.mjs";
 import { buildEvidenceDiagnosticTrace } from "@/utils/evidence-diagnostic-trace.mjs";
-import { classifyUniqueEvidenceItems } from "@/utils/evidence-detection-pipeline.mjs";
+import { classifyUniqueEvidenceItems, getModeProcessingNotice } from "@/utils/evidence-detection-pipeline.mjs";
+import { inspectImageQuality } from "@/utils/image-quality-gate.mjs";
 import { matchLegalSignalsInText, getLegalSignalDictionaryMetadata } from "@/utils/legal-signal-matcher.mjs";
 import { selectDerivedProcessingSource } from "@/utils/derived-processing-source.mjs";
 import { attachResearchRun, formatReviewCanvasLabel, getResearchArtifacts, getReviewPreviewSource, prepareResearchQueueForPersistence, resolveReviewCanvasSource } from "@/utils/review-preview-source.mjs";
@@ -380,6 +381,26 @@ type FieldQualityAssessment = {
 };
 
 type EvidenceTimelineRun = ReturnType<typeof createEvidenceTimelineRun>;
+
+function slipDataFromTimelineEvent(event: EvidenceTimelineRun["events"][number]): SlipExtraction {
+  const value = (key: keyof NonNullable<typeof event.fields>) => event.fields?.[key]?.value ?? null;
+  const amountValue = value("amount");
+  const amount = amountValue == null ? null : Number(amountValue);
+  return {
+    document_type: "bank_transfer_slip",
+    bank: { name: value("sender_bank") || value("receiver_bank"), confidence: 0 },
+    transaction: {
+      date: value("date"), time: value("time"),
+      amount: amount != null && Number.isFinite(amount) && amount > 0 ? amount : null,
+      currency: "THB", fee: null, reference_no: value("reference_no"), transaction_id: null, note: value("memo"),
+    },
+    sender: { name: value("sender_name"), bank: value("sender_bank"), account_no: value("sender_account") },
+    receiver: { name: value("receiver_name"), bank: value("receiver_bank"), account_no: value("receiver_account") },
+    confidence: { date: 0, time: 0, amount: 0, reference_no: 0, sender_name: 0, receiver_name: 0, sender_account: 0, receiver_account: 0 },
+    raw_text: [],
+    warnings: ["สร้างรายละเอียดเอกสารจากข้อมูลธุรกรรมใน Timeline Run; ค่าความเชื่อมั่นรายฟิลด์ไม่มีอยู่ใน Run"],
+  };
+}
 
 const assessFieldQualityTyped = assessFieldQuality as unknown as (
   input: Record<string, unknown>,
@@ -418,8 +439,8 @@ type LegalSignalHit = {
   sourceFileName: string;
   page: number;
   text: string;
-  confidence: number;
-  bounds: { x: number; y: number; width: number; height: number };
+  confidence: number | null;
+  bounds: { x: number; y: number; width: number; height: number } | null;
   provisionId: string;
   lawId: string;
   phrase: string;
@@ -469,6 +490,16 @@ type DuplicateAuditMatrix = {
 const subscribeToHydration = () => () => {};
 const getClientHydrationSnapshot = () => true;
 const getServerHydrationSnapshot = () => false;
+
+const encodeArrayBufferBase64 = (buffer: ArrayBuffer) => {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length)));
+  }
+  return btoa(binary);
+};
 
 export default function MasterEvidenceWorkspace() {
   const [currentStep, setCurrentStep] = useState(1);
@@ -601,16 +632,29 @@ export default function MasterEvidenceWorkspace() {
       derivedDimensions?: { width: number; height: number } | null;
       reviewOnly: true;
     };
+    imageQuality?: {
+      status: string;
+      flags: string[];
+      blocked: boolean;
+      width: number | null;
+      height: number | null;
+      laplacianVariance: number | null;
+      sampledRegions?: number;
+    };
   }>>([]);
   const [queuePersistenceReady, setQueuePersistenceReady] = useState(false);
   const [activeProcessingRunId, setActiveProcessingRunId] = useState<string | null>(null);
   const [timelineRuns, setTimelineRuns] = useState<EvidenceTimelineRun[]>([]);
+  const [sharedDocumentRunId, setSharedDocumentRunId] = useState<string | null>(null);
   const [timelineModalOpen, setTimelineModalOpen] = useState(false);
   const [selectedItemIndex, setSelectedItemIndex] = useState<number>(0);
   const [selectedSliceIndex, setSelectedSliceIndex] = useState<number>(0);
   const [selectedSlipRecordId, setSelectedSlipRecordId] = useState<string | null>(null);
   const [aiScanItemId, setAiScanItemId] = useState<string | null>(null);
   const [aiScanMessage, setAiScanMessage] = useState<string | null>(null);
+  useEffect(() => {
+    if (!sharedDocumentRunId && timelineRuns[0]) setSharedDocumentRunId(timelineRuns[0].run_id);
+  }, [sharedDocumentRunId, timelineRuns]);
   const exactDuplicateGroups = useMemo(() => findExactFileDuplicateGroups(stagedQueue.map((item) => ({
     id: item.id,
     fileName: item.file.name,
@@ -685,61 +729,6 @@ export default function MasterEvidenceWorkspace() {
     () => summarizeDetectedSlipRecipients(ledgerRecords),
     [ledgerRecords]
   );
-  const legalSignalHits = useMemo<LegalSignalHit[]>(() => {
-    const hits: LegalSignalHit[] = [];
-    for (const item of stagedQueue) {
-      for (const page of item.chatEvidenceLayers || []) {
-        const groups = new Map<string, {
-          text: string;
-          confidence: number;
-          bounds: { x: number; y: number; width: number; height: number };
-        }>();
-        for (const line of page.layer2) {
-          const text = (line.sourceLineText || line.text || "").trim();
-          if (!text) continue;
-          const key = `${line.groupId}:${text}`;
-          const current = groups.get(key);
-          if (current) {
-            const x1 = Math.min(current.bounds.x, line.bounds.x);
-            const y1 = Math.min(current.bounds.y, line.bounds.y);
-            const x2 = Math.max(current.bounds.x + current.bounds.width, line.bounds.x + line.bounds.width);
-            const y2 = Math.max(current.bounds.y + current.bounds.height, line.bounds.y + line.bounds.height);
-            current.bounds = { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
-            current.confidence = Math.max(current.confidence, line.confidence);
-          } else {
-            groups.set(key, { text, confidence: line.confidence, bounds: line.bounds });
-          }
-        }
-        for (const [groupKey, group] of groups) {
-          for (const match of matchLegalSignalsInText(group.text)) {
-            hits.push({
-              id: `${item.id}-${page.pageNumber}-${groupKey}-${match.provisionId}-${match.phrase}`,
-              sourceItemId: item.id,
-              sourceFileName: item.file.name,
-              page: page.pageNumber,
-              text: group.text,
-              confidence: group.confidence,
-              bounds: group.bounds,
-              provisionId: match.provisionId,
-              lawId: match.lawId,
-              phrase: match.phrase,
-              sourceKind: match.sourceKind,
-              sourceSha256: item.meta?.sha256 || null,
-              sourceUrl: match.sourceUrl || null,
-              sourceStatus: match.sourceStatus || null,
-              sourceVersion: match.sourceVersion || null,
-              locator: match.locator || null,
-              reviewStatus: "human_review_required",
-              legalDecision: false,
-              missingEvidence: match.missingEvidence,
-              counterIndicators: match.counterIndicators,
-            });
-          }
-        }
-      }
-    }
-    return hits;
-  }, [stagedQueue]);
   const legalSignalMetadata = getLegalSignalDictionaryMetadata();
   const [legalResearchByHit, setLegalResearchByHit] = useState<Record<string, LegalResearchResult>>({});
   const [legalResearchingHitId, setLegalResearchingHitId] = useState<string | null>(null);
@@ -1566,6 +1555,7 @@ export default function MasterEvidenceWorkspace() {
       queue: typeof stagedQueue,
       stage: string,
       status: "QUEUED" | "RUNNING" | "COMPLETED" | "PARTIAL" | "FAILED" | "INTERRUPTED",
+      externalPipeline: unknown = null,
     ) => {
       const run = createEvidenceTimelineRun({
         runId: processingRunId,
@@ -1575,12 +1565,15 @@ export default function MasterEvidenceWorkspace() {
         startedAt: processingRunStartedAt,
         updatedAt: new Date().toISOString(),
         queue,
+        externalPipeline,
       });
       const validation = validateEvidenceTimelineRun(run);
       if (!validation.ok) throw new Error(`Timeline run validation failed: ${validation.errors.join(", ")}`);
       await saveEvidenceTimelineRun(run);
       setTimelineRuns((current) => [run, ...current.filter((item) => item.run_id !== processingRunId)]
         .sort((a, b) => b.updated_at.localeCompare(a.updated_at)));
+      setSharedDocumentRunId(processingRunId);
+      return run;
     };
     setActiveProcessingRunId(processingRunId);
     setErrorMsg(null);
@@ -1617,14 +1610,13 @@ export default function MasterEvidenceWorkspace() {
       };
     });
 
-    // Do not invoke the un-certified long-chat detector during the primary
-    // workflow. Research manifests can still be imported explicitly from the
-    // review panel, while the original file remains the evidence source.
+    // Keep the optional research detector out of the primary workflow. The
+    // standard Gemini/OpenTyphoon OCR path below still processes the selected
+    // mode, and research manifests remain available from the review panel.
     currentQueue = currentQueue.map((item) => item.isDuplicate ? item : {
       ...item,
       researchRun: undefined,
       selectedReviewArtifactId: "original",
-      processingWarnings: [...(item.processingWarnings || []), "ปิดการตรวจสลิปอัตโนมัติ; กรุณาเลือก/ครอปภาพสลิปเอง หรือกด Gemini เพื่อสกัดเป็นข้อเสนอรอตรวจ"],
     });
     setStagedQueue(currentQueue);
 
@@ -1642,7 +1634,16 @@ export default function MasterEvidenceWorkspace() {
     // local engine, and processing remains review-only if enhancement fails.
     currentQueue = await mapWithConcurrency(currentQueue, 1, async (item, index) => {
       if (item.isDuplicate) return item;
-      setBatchProgress({ current: index + 1, total: currentQueue.length, currentFileName: item.file.name, phase: "สร้างภาพอนุพันธ์สำหรับ QR/OCR (ต้นฉบับไม่เปลี่ยน)" });
+      setBatchProgress({ current: index + 1, total: currentQueue.length, currentFileName: item.file.name, phase: "ตรวจคุณภาพภาพและสร้างภาพช่วยอ่าน (ต้นฉบับไม่เปลี่ยน)" });
+      const imageQuality = await inspectImageQuality(item.file);
+      const imageQualityWarning = imageQuality.flags.length
+        ? `ตรวจคุณภาพภาพพบจุดให้ทบทวน: ${imageQuality.flags.join(", ")} (ขนาด ${imageQuality.width ?? "ไม่ทราบ"}×${imageQuality.height ?? "ไม่ทราบ"} px; Laplacian ${typeof imageQuality.laplacianVariance === "number" && Number.isFinite(imageQuality.laplacianVariance) ? imageQuality.laplacianVariance.toFixed(1) : "วัดไม่ได้"}; อ่านตัวอย่าง ${imageQuality.sampledRegions ?? 0} จุด) — ยังประมวลผลต่อและคงสถานะให้ตรวจทาน`
+        : null;
+      const inspectedItem = {
+        ...item,
+        imageQuality,
+        processingWarnings: [...(item.processingWarnings || []), ...(imageQualityWarning ? [imageQualityWarning] : [])],
+      };
       try {
         const form = new FormData();
         form.append("image", item.file, item.file.name);
@@ -1658,23 +1659,23 @@ export default function MasterEvidenceWorkspace() {
         } | null;
         if (!response.ok || !payload?.success || !payload.derivedImage || !payload.metadata) {
           const selected = selectDerivedProcessingSource(item.file, { status: payload?.status || "unavailable", message: payload?.message || `ระบบสร้างภาพช่วยอ่านตอบกลับ HTTP ${response.status}` });
-          return { ...item, processingFile: selected.file, processingWarnings: [...(item.processingWarnings || []), selected.warning].filter(Boolean) };
+          return { ...inspectedItem, processingFile: selected.file, processingWarnings: [...(inspectedItem.processingWarnings || []), selected.warning].filter(Boolean) };
         }
         const derivedBlob = await (await fetch(payload.derivedImage)).blob();
         const derivedFile = new File([derivedBlob], `${item.file.name}.derived.png`, { type: "image/png", lastModified: Date.now() });
         const selected = selectDerivedProcessingSource(item.file, { status: "success", derivedFile, metadata: { ...payload.metadata, reviewOnly: true } });
         return {
-          ...item,
+          ...inspectedItem,
           processingFile: selected.file,
           // Let the review canvas use the durable legacy derived preview until
           // an explicit research artifact is selected by the reviewer.
           selectedReviewArtifactId: "",
           reviewPreviewUrl: payload.derivedImage,
           enhancementArtifact: { ...payload.metadata, status: payload.metadata.status || "success", reviewOnly: true },
-          processingWarnings: [...(item.processingWarnings || []), `QR/OCR ใช้ภาพอนุพันธ์จาก ${payload.metadata.engine === "opencv-forensic-fallback" ? "Python/OpenCV" : payload.metadata.engine}; ต้นฉบับและ SHA-256 ไม่เปลี่ยน`],
+          processingWarnings: [...(inspectedItem.processingWarnings || []), `QR/OCR ใช้ภาพอนุพันธ์จาก ${payload.metadata.engine === "opencv-forensic-fallback" ? "Python/OpenCV" : payload.metadata.engine}; ต้นฉบับและ SHA-256 ไม่เปลี่ยน`],
         };
       } catch (error) {
-        return { ...item, processingFile: item.file, processingWarnings: [...(item.processingWarnings || []), `สร้างภาพอนุพันธ์ไม่สำเร็จ; ใช้ต้นฉบับต่อและคงสถานะรอตรวจทาน (${error instanceof Error ? error.message : "unknown error"})`] };
+        return { ...inspectedItem, processingFile: item.file, processingWarnings: [...(inspectedItem.processingWarnings || []), `สร้างภาพอนุพันธ์ไม่สำเร็จ; ใช้ต้นฉบับต่อและคงสถานะรอตรวจทาน (${error instanceof Error ? error.message : "unknown error"})`] };
       }
     });
     setStagedQueue(currentQueue);
@@ -2446,8 +2447,60 @@ export default function MasterEvidenceWorkspace() {
       setErrorMsg(error instanceof Error ? `บันทึกผลประมวลผลในเครื่องไม่สำเร็จ: ${error.message}` : "บันทึกผลประมวลผลในเครื่องไม่สำเร็จ");
     }
     try {
-      const hasFailedItems = currentQueue.some((item) => !item.isDuplicate && item.status === "error");
-      await persistTimelineSnapshot(currentQueue, queueSnapshotSaved ? "RESULTS_PERSISTED" : "QUEUE_SAVE_FAILED", queueSnapshotSaved ? (hasFailedItems ? "PARTIAL" : "COMPLETED") : "PARTIAL");
+      const failedOcrPageCount = [...ocrFailedPagesByItem.values()].reduce((sum, pages) => sum + pages.size, 0);
+      const failedQrPageCount = [...qrFailedPagesByItem.values()].reduce((sum, pages) => sum + pages.size, 0);
+      const finalStatus = resolveEvidenceTimelineFinalStatus({
+        queueSaved: queueSnapshotSaved,
+        queue: currentQueue,
+        failedOcrPageCount,
+        failedQrPageCount,
+        preparationFailureCount: chatPreparationFailures.size,
+      });
+      const finalRun = await persistTimelineSnapshot(currentQueue, queueSnapshotSaved ? "RESULTS_PERSISTED" : "QUEUE_SAVE_FAILED", finalStatus);
+      try {
+        const agentSourceIds = new Set(finalRun.events
+          .filter((event) => event.kind === "TRANSACTION_CANDIDATE")
+          .map((event) => event.source.evidence_id));
+        const runSourceById = new Map(finalRun.sources.map((source) => [source.evidence_id, source]));
+        let agentImageBytes = 0;
+        const agentSourceImages = [];
+        for (const item of currentQueue) {
+          if (item.isDuplicate || !agentSourceIds.has(item.id)) continue;
+          const source = runSourceById.get(item.id);
+          if (!source || source.sha256 !== item.meta?.sha256 || item.file.size <= 0 || item.file.size > 18 * 1024 * 1024) continue;
+          if (agentImageBytes + item.file.size > 24 * 1024 * 1024) break;
+          agentImageBytes += item.file.size;
+          agentSourceImages.push({
+            evidence_id: item.id,
+            file_name: item.file.name,
+            mime_type: item.file.type || "application/octet-stream",
+            content_base64: encodeArrayBufferBase64(await item.file.arrayBuffer()),
+          });
+        }
+        const response = await fetch(`/api/evidence-runs/${encodeURIComponent(processingRunId)}/external-pipeline`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          cache: "no-store",
+          body: JSON.stringify({ run: finalRun, source_images: agentSourceImages }),
+        });
+        const pipeline = await response.json().catch(() => null);
+        if (!response.ok || !pipeline || pipeline.run_id !== processingRunId) {
+          throw new Error(typeof pipeline?.error === "string" ? pipeline.error : `HTTP ${response.status}`);
+        }
+        await persistTimelineSnapshot(currentQueue, queueSnapshotSaved ? "EXTERNAL_PIPELINE_COMPLETED" : "EXTERNAL_PIPELINE_PARTIAL", finalStatus, pipeline);
+      } catch (pipelineError) {
+        const message = pipelineError instanceof Error ? pipelineError.message : "worker ประมวลผลไม่สำเร็จ";
+        const failedPipeline = {
+          schema_version: "digital-evidence.external-pipeline-replacement.v1",
+          implementation: "new_replacement_not_original_agents",
+          run_id: processingRunId,
+          status: "FAILED",
+          error: message,
+          stages: [],
+          artifacts: null,
+        };
+        await persistTimelineSnapshot(currentQueue, "EXTERNAL_PIPELINE_FAILED", finalStatus, failedPipeline);
+      }
     } catch (error) {
       setErrorMsg(error instanceof Error ? `ประมวลผลเสร็จ แต่บันทึก Run สำหรับ Timeline ไม่สำเร็จ: ${error.message}` : "ประมวลผลเสร็จ แต่บันทึก Run สำหรับ Timeline ไม่สำเร็จ");
     }
@@ -2763,15 +2816,110 @@ export default function MasterEvidenceWorkspace() {
     }
   }, [currentGlobalPage, currentTime, evidenceMode, pdpaEnabled, previewImage, evidenceState, centerView, selectedItemIndex, selectedSliceIndex, selectedSlipRecordId, stagedQueue, targetName, totalPages]);
 
-  // Dynamic Cover Sheet Data calculation
+  const sharedDocumentRun = useMemo(
+    () => timelineRuns.find((run) => run.run_id === sharedDocumentRunId) || timelineRuns[0] || null,
+    [timelineRuns, sharedDocumentRunId],
+  );
+  const sharedRunTransactions = useMemo(
+    () => (sharedDocumentRun?.events || []).filter((event) => event.kind === "TRANSACTION_CANDIDATE"),
+    [sharedDocumentRun],
+  );
+  const sharedRunEvidenceState = useMemo<ForensicEvidenceState>(() => {
+    if (!sharedDocumentRun) return PURE_ZERO_STATE;
+    const confirmed = sharedRunTransactions.filter((event) => event.review_status === "CONFIRMED");
+    const confirmedAmount = confirmed.reduce((sum, event) => sum + Number(event.fields?.amount?.value || 0), 0);
+    const recipients = new Map<string, number>();
+    for (const event of confirmed) {
+      const name = event.fields?.receiver_name?.value?.trim();
+      const amount = Number(event.fields?.amount?.value || 0);
+      if (name && amount > 0) recipients.set(name, (recipients.get(name) || 0) + amount);
+    }
+    const topRecipient = [...recipients.entries()].sort((a, b) => b[1] - a[1])[0];
+    const selectedRecipient = targetName && recipients.has(targetName) ? targetName : topRecipient?.[0] || null;
+    const receiverTotal = selectedRecipient ? recipients.get(selectedRecipient) || 0 : 0;
+    const referenceCounts = new Map<string, number>();
+    sharedRunTransactions.forEach((event) => {
+      const reference = event.fields?.reference_no?.value?.trim();
+      if (reference) referenceCounts.set(reference, (referenceCounts.get(reference) || 0) + 1);
+    });
+    return {
+      totalNetLoss: confirmedAmount,
+      slipCount: sharedRunTransactions.length,
+      chatPageCount: sharedDocumentRun.sources.reduce((sum, source) => sum + (source.category === "CHAT" ? source.page_count || 0 : 0), 0),
+      poiName: selectedRecipient,
+      poiLossSum: receiverTotal,
+      corroboratedPairsCount: 0,
+      duplicateCount: [...referenceCounts.values()].filter((count) => count > 1).reduce((sum, count) => sum + count, 0),
+      processedAt: sharedDocumentRun.updated_at,
+    };
+  }, [sharedDocumentRun, sharedRunTransactions, targetName]);
+  const sharedRunManifest = useMemo<HashManifestEntry[]>(() => (sharedDocumentRun?.sources || []).map((source, index) => ({
+    no: index + 1,
+    file_name: source.file_name,
+    file_type: source.category === "CHAT" || source.category === "SLIP" ? source.category : "NOT_FOUND",
+    size_bytes: source.file_size,
+    sha256: source.sha256,
+    intake_timestamp: sharedDocumentRun.started_at,
+  })), [sharedDocumentRun]);
+  const sharedRunQueue = useMemo(() => {
+    if (!sharedDocumentRun) return [];
+    const sourceById = new Map(sharedDocumentRun.sources.map((source) => [source.evidence_id, source]));
+    return stagedQueue.filter((item) => {
+      const source = sourceById.get(item.id);
+      return item.processingRunId === sharedDocumentRun.run_id
+        && Boolean(source)
+        && (source?.sha256 || null) === (item.meta?.sha256 || null);
+    }).map((item) => {
+      const sourceEvents = sharedDocumentRun.events.filter((event) => event.source.evidence_id === item.id && event.kind === "TRANSACTION_CANDIDATE");
+      if (item.category === "CHAT") {
+        const runEventByRecordId = new Map(sourceEvents.map((event) => [event.transaction_id, event]));
+        return {
+          ...item,
+          embeddedSlips: (item.embeddedSlips || []).map((record) => {
+            const event = runEventByRecordId.get(record.id);
+            return event ? { ...record, data: slipDataFromTimelineEvent(event), isConfirmed: event.review_status === "CONFIRMED" } : record;
+          }),
+        };
+      }
+      const event = sourceEvents[0];
+      return event ? { ...item, data: slipDataFromTimelineEvent(event), isConfirmed: event.review_status === "CONFIRMED" } : item;
+    });
+  }, [sharedDocumentRun, stagedQueue]);
+  const sharedRunLegalSignalHits = useMemo<LegalSignalHit[]>(() => {
+    if (!sharedDocumentRun) return [];
+    return (sharedDocumentRun.chat_messages || []).flatMap((message) => matchLegalSignalsInText(message.text).map((match, index) => ({
+      id: `${sharedDocumentRun.run_id}-${message.message_id}-${match.provisionId}-${index}`,
+      sourceItemId: message.source_evidence_id,
+      sourceFileName: message.file_name,
+      page: message.page_number || 0,
+      text: message.text,
+      confidence: null,
+      bounds: message.bounds,
+      provisionId: match.provisionId,
+      lawId: match.lawId,
+      phrase: match.phrase,
+      sourceKind: match.sourceKind,
+      sourceSha256: message.source_sha256,
+      sourceUrl: match.sourceUrl,
+      sourceStatus: match.sourceStatus,
+      sourceVersion: match.sourceVersion,
+      locator: match.locator,
+      reviewStatus: "human_review_required" as const,
+      legalDecision: false as const,
+      missingEvidence: match.missingEvidence,
+      counterIndicators: match.counterIndicators,
+    })));
+  }, [sharedDocumentRun]);
+
+  // Document views project their evidence fields from the selected Timeline Run.
   const coverSheetData: CourtCoverSheetData = useMemo(() => {
     return {
       dossier_title: "รายงานสรุปแฟ้มพยานหลักฐานดิจิทัล",
       case_number: caseNumber,
-      timestamp: evidenceState.processedAt || (mounted ? new Date().toLocaleString("th-TH") : "รอประมวลผล"),
+      timestamp: sharedDocumentRun?.updated_at || "ยังไม่มี Run",
       defaults: {
-        chat_pages: evidenceState.chatPageCount,
-        slip_pages: evidenceState.slipCount,
+        chat_pages: sharedRunEvidenceState.chatPageCount,
+        slip_pages: sharedRunEvidenceState.slipCount,
       },
       active_cards: {
         summary_ledger: {
@@ -2779,12 +2927,12 @@ export default function MasterEvidenceWorkspace() {
           pages: 1,
         },
         poi_target: {
-          enabled: !!(evidenceState.poiName || targetName),
+          enabled: !!sharedRunEvidenceState.poiName,
           name: pdpaEnabled
-            ? maskPersonName(targetName || evidenceState.poiName, true)
-            : targetName || evidenceState.poiName || "นายวิชัย ใจดี",
+            ? maskPersonName(sharedRunEvidenceState.poiName || "", true)
+            : sharedRunEvidenceState.poiName || "ไม่พบผู้รับที่ยืนยันแล้ว",
           pages: 1,
-          amount: evidenceState.poiLossSum.toLocaleString("th-TH", { minimumFractionDigits: 2 }),
+          amount: sharedRunEvidenceState.poiLossSum.toLocaleString("th-TH", { minimumFractionDigits: 2 }),
         },
         corroborated_pairs: {
           enabled: false,
@@ -2794,7 +2942,7 @@ export default function MasterEvidenceWorkspace() {
         forensic_net: {
           enabled: true,
           duplicates_cut: 0,
-          net_loss_amount: evidenceState.totalNetLoss.toLocaleString("th-TH", { minimumFractionDigits: 2 }),
+          net_loss_amount: sharedRunEvidenceState.totalNetLoss.toLocaleString("th-TH", { minimumFractionDigits: 2 }),
         },
         hash_manifest: {
           enabled: true,
@@ -2807,7 +2955,7 @@ export default function MasterEvidenceWorkspace() {
         },
       },
     };
-  }, [caseNumber, evidenceState, mounted, targetName, pdpaEnabled]);
+  }, [caseNumber, sharedDocumentRun, sharedRunEvidenceState, pdpaEnabled]);
 
   // Step 2 Target Management Handlers
   const addTargetPerson = (raw: string, role = "ผู้รับโอน (Receiver)", amount = 0, count = 1) => {
@@ -2924,7 +3072,7 @@ export default function MasterEvidenceWorkspace() {
   // Evidence Reference Mapping must be derived from observed OCR occurrences.
   // The legal dictionary supplies review leads only; it must never supply a
   // sample sentence as if that sentence appeared in the user's evidence.
-  const courtEvidenceMapping = useMemo(() => legalSignalHits.map((hit) => {
+  const courtEvidenceMapping = useMemo(() => sharedRunLegalSignalHits.map((hit) => {
     const lawId = `${hit.lawId} ${hit.provisionId}`.toLowerCase();
     const lawType = /อาญา|criminal|penal|computer|technology|crime/.test(lawId) ? "CRIMINAL" : "CIVIL";
     return {
@@ -2944,7 +3092,7 @@ export default function MasterEvidenceWorkspace() {
       bounds: hit.bounds,
       confidence: hit.confidence,
     };
-  }), [legalSignalHits]);
+  }), [sharedRunLegalSignalHits]);
 
   const filteredEvidenceMapping = useMemo(() => {
     return courtEvidenceMapping.filter((item) => {
@@ -2980,17 +3128,21 @@ export default function MasterEvidenceWorkspace() {
     return canvas.toDataURL("image/png");
   };
 
-  const buildExportPayload = async (items = stagedQueue) => {
+  const buildExportPayload = async (items = sharedRunQueue) => {
     const selectedItemIds = new Set(items.map((item) => item.id));
-    const selectedLegalSignalHits = legalSignalHits.filter((hit) => selectedItemIds.has(hit.sourceItemId));
+    const selectedEvidenceIds = new Set(sharedDocumentRun?.sources
+      .filter((source) => selectedItemIds.has(source.evidence_id))
+      .map((source) => source.evidence_id) || []);
+    const selectedLegalSignalHits = sharedRunLegalSignalHits.filter((hit) => selectedItemIds.has(hit.sourceItemId));
     const selectedEvidenceMapping = courtEvidenceMapping.filter((item) =>
       selectedLegalSignalHits.some((hit) => hit.id === item.id));
     return {
     caseNumber,
+    runId: sharedDocumentRun?.run_id || null,
     generatedAt: new Date().toISOString(),
     exportPasswordSet: Boolean(exportPassword.trim()),
     coverData: coverSheetData,
-    evidenceState,
+    evidenceState: sharedRunEvidenceState,
     legalSignalAudit: {
       dictionary: legalSignalMetadata,
       legalDecision: false,
@@ -2998,17 +3150,31 @@ export default function MasterEvidenceWorkspace() {
       hits: selectedLegalSignalHits,
       evidenceReferenceMapping: selectedEvidenceMapping,
     },
-    slipRecords: ledgerRecords.filter((record) => selectedItemIds.has(record.sourceItemId)).map((record) => ({
-      source_file: record.source,
-      source_sha256: record.sha256,
-      chat_page: record.chatPage,
-      dossier_page: record.dossierPage,
-      source_bounds: record.bounds || null,
-      is_confirmed: record.isConfirmed,
-      needs_review: record.needsReview,
-      data: record.data,
+    slipRecords: sharedRunTransactions.filter((event) => selectedEvidenceIds.has(event.source.evidence_id)).map((event) => ({
+      source_file: event.source.file_name,
+      source_sha256: event.source.sha256,
+      chat_page: event.source.page_number,
+      dossier_page: null,
+      source_bounds: event.source.bounds || null,
+      is_confirmed: event.review_status === "CONFIRMED",
+      needs_review: event.review_status !== "CONFIRMED",
+      data: slipDataFromTimelineEvent(event),
     })),
-    manifestEntries: manifestList,
+    pythonAgentPipeline: sharedDocumentRun?.external_pipeline?.python_agents ? {
+      status: sharedDocumentRun.external_pipeline.python_agents.status,
+      stages: sharedDocumentRun.external_pipeline.python_agents.stages,
+      transactionCount: sharedDocumentRun.external_pipeline.python_agents.artifacts?.transactions?.length || 0,
+      recipientCount: sharedDocumentRun.external_pipeline.python_agents.artifacts?.people_index?.length || 0,
+      timeline11d: sharedDocumentRun.external_pipeline.python_agents.artifacts?.timeline_11d || [],
+    } : null,
+    skillHooks: sharedDocumentRun?.external_pipeline?.skill_hooks ? {
+      runId: sharedDocumentRun.external_pipeline.skill_hooks.run_id,
+      trigger: sharedDocumentRun.external_pipeline.skill_hooks.trigger,
+      status: sharedDocumentRun.external_pipeline.skill_hooks.status,
+      invocationCount: sharedDocumentRun.external_pipeline.skill_hooks.invocation_count,
+      invocations: sharedDocumentRun.external_pipeline.skill_hooks.invocations,
+    } : null,
+    manifestEntries: sharedRunManifest,
     stagedItems: await Promise.all(items.filter((item) => !item.stitchedIntoItemId).map(async (item) => ({
       fileName: item.file.name,
       category: item.category,
@@ -3017,7 +3183,7 @@ export default function MasterEvidenceWorkspace() {
       pages: item.category === "CHAT" && item.chatSlices?.length
         ? item.chatSlices.map((imageData, index) => ({ imageData, label: `หน้าแชท ${index + 1} / ${item.chatSlices!.length}` }))
         : [{ imageData: await fileToPngDataUrl(item.file), label: item.file.name }],
-    }))),
+  }))),
     };
   };
 
@@ -3027,7 +3193,7 @@ export default function MasterEvidenceWorkspace() {
     if (body) {
       body.append("exportPassword", exportPassword.trim());
       body.append("payload", JSON.stringify(payload));
-      stagedQueue.forEach((item) => body.append("sourceFiles", item.file, item.file.name));
+      sharedRunQueue.filter((item) => !item.stitchedIntoItemId).forEach((item) => body.append("sourceFiles", item.file, item.file.name));
     }
     const response = await fetch(endpoint, {
       method: "POST",
@@ -4034,8 +4200,8 @@ export default function MasterEvidenceWorkspace() {
                 )}
 
                 {/* PHASE 2 EXECUTE BUTTON */}
-                <div className="rounded-md border border-amber-400/25 bg-amber-950/20 px-2.5 py-2 text-[10px] leading-relaxed text-amber-200">
-                  การประมวลผลจะส่งภาพไป Gemini ก่อน และส่งไป OpenTyphoon เฉพาะเมื่อ Gemini ใช้งานไม่ได้; ผล OCR และกรอบสลิปยังเป็นข้อมูลรอตรวจ
+                <div className="rounded-md border border-amber-400/25 bg-amber-950/20 px-2.5 py-2 text-[10px] leading-relaxed text-amber-200" role="status" data-testid="mode-processing-notice">
+                  {getModeProcessingNotice(evidenceMode)}
                 </div>
                 <button
                   type="button"
@@ -4091,6 +4257,18 @@ export default function MasterEvidenceWorkspace() {
                           <div className="text-[11px] font-medium text-slate-200 truncate">
                             {item.file.name}
                           </div>
+                          {item.imageQuality && (
+                            <div
+                              className={`mt-0.5 text-[10px] ${item.imageQuality.flags.length ? "text-amber-300" : item.imageQuality.status === "NOT_FOUND" ? "text-slate-400" : "text-emerald-300"}`}
+                              title={`ประเมินจากตัวอย่างภาพสูงสุด 5 จุด · Laplacian ${typeof item.imageQuality.laplacianVariance === "number" && Number.isFinite(item.imageQuality.laplacianVariance) ? item.imageQuality.laplacianVariance.toFixed(1) : "วัดไม่ได้"} · ${item.imageQuality.width ?? "?"}×${item.imageQuality.height ?? "?"} px`}
+                            >
+                              {item.imageQuality.flags.length
+                                ? `ตรวจคุณภาพพบจุดให้ทบทวน: ${item.imageQuality.flags.join(", ")} · ประมวลผลต่อได้`
+                                : item.imageQuality.status === "NOT_FOUND"
+                                  ? "วัดคุณภาพภาพไม่ได้ · ประมวลผลต่อได้"
+                                  : `ตรวจคุณภาพเบื้องต้นแล้ว · ${item.imageQuality.width ?? "?"}×${item.imageQuality.height ?? "?"} px · ตรวจตัวอย่าง ${item.imageQuality.sampledRegions ?? 0} จุด`}
+                            </div>
+                          )}
                           <div className="flex items-center gap-1.5 mt-0.5">
                             {item.status === "processing" ? (
                               <span className="text-[10px] text-amber-400 font-mono animate-pulse">
@@ -4868,19 +5046,28 @@ export default function MasterEvidenceWorkspace() {
             )}
 
             {centerView === "COVER_PAGE" && (
-              <CourtCoverSheet data={coverSheetData} />
+              <div className="flex h-full flex-col items-center gap-2 overflow-auto">
+                <p className="w-full text-center font-mono text-[10px] text-slate-500">ข้อมูลหลักฐานจาก Run: {sharedDocumentRun?.run_id || "ยังไม่มี Run"}</p>
+                <CourtCoverSheet data={coverSheetData} />
+              </div>
             )}
 
             {centerView === "HASH_MANIFEST" && (
-              <HashManifestTable entries={manifestList} caseNumber={caseNumber} />
+              <div className="flex h-full flex-col items-center gap-2 overflow-auto">
+                <p className="w-full text-center font-mono text-[10px] text-slate-500">ข้อมูลหลักฐานจาก Run: {sharedDocumentRun?.run_id || "ยังไม่มี Run"}</p>
+                <HashManifestTable entries={sharedRunManifest} caseNumber={caseNumber} />
+              </div>
             )}
 
             {centerView === "EXECUTIVE_SUMMARY" && (
-              <ExecutiveSummarySheet
-                evidence={evidenceState}
-                caseNumber={caseNumber}
-                suspectName={targetName}
-              />
+              <div className="flex h-full flex-col items-center gap-2 overflow-auto">
+                <p className="w-full text-center font-mono text-[10px] text-slate-500">ข้อมูลหลักฐานจาก Run: {sharedDocumentRun?.run_id || "ยังไม่มี Run"}</p>
+                <ExecutiveSummarySheet
+                  evidence={sharedRunEvidenceState}
+                  caseNumber={caseNumber}
+                  suspectName={sharedRunEvidenceState.poiName || undefined}
+                />
+              </div>
             )}
           </div>
 
@@ -5411,7 +5598,9 @@ export default function MasterEvidenceWorkspace() {
       {timelineModalOpen && (
         <UnifiedTimelineModal
           runs={timelineRuns}
-          initialRunId={activeProcessingRunId}
+          initialRunId={sharedDocumentRun?.run_id || activeProcessingRunId}
+          onSelectRunId={setSharedDocumentRunId}
+          evidenceItems={stagedQueue}
           onClose={() => setTimelineModalOpen(false)}
           onOpenSource={openTimelineSource}
         />
@@ -5424,13 +5613,15 @@ export default function MasterEvidenceWorkspace() {
         <ModeProvider>
           <MasterDossierFullBook
             coverData={coverSheetData}
-            evidenceState={evidenceState}
-            extractedSlip={extractedData}
-            previewImage={previewImage}
-            stagedItems={stagedQueue}
-            manifestEntries={manifestList}
+            evidenceState={sharedRunEvidenceState}
+            extractedSlip={null}
+            previewImage={null}
+            stagedItems={sharedRunQueue}
+            runEvents={sharedDocumentRun?.events || []}
+            manifestEntries={sharedRunManifest}
             caseNumber={caseNumber}
-            suspectName={targetName}
+            runId={sharedDocumentRun?.run_id || null}
+            suspectName={sharedRunEvidenceState.poiName || undefined}
             exportPassword={exportPassword}
             onClose={() => setFullBookOpen(false)}
           />
@@ -6186,19 +6377,19 @@ export default function MasterEvidenceWorkspace() {
                   <div>
                     <h4 className="font-bold text-amber-200">สัญญาณจาก OCR ที่อาจเกี่ยวข้อง</h4>
                     <p className="mt-1 text-[10px] text-slate-400">
-                      Dictionary {legalSignalMetadata.dictionaryVersion} · พบ {legalSignalHits.length} จุด · ทุกจุดเป็น review lead ไม่ใช่ข้อสรุป
+                      Run {sharedDocumentRun?.run_id || "ยังไม่มี Run"} · Dictionary {legalSignalMetadata.dictionaryVersion} · พบ {sharedRunLegalSignalHits.length} จุด · ทุกจุดเป็น review lead ไม่ใช่ข้อสรุป
                     </p>
                   </div>
                   <span className="rounded border border-amber-300/30 px-2 py-1 text-[10px] font-mono text-amber-200">HUMAN REVIEW REQUIRED</span>
                 </div>
-                {legalSignalHits.length === 0 ? (
+                {sharedRunLegalSignalHits.length === 0 ? (
                   <div className="mt-3 rounded border border-white/10 bg-black/20 p-3 text-[11px] text-slate-400">
                     ยังไม่พบสัญญาณจากข้อความ OCR ที่ผ่าน dictionary นี้ · ไม่ได้แปลว่าไม่มีเหตุการณ์หรือไม่มีความผิด
                   </div>
                 ) : (
                   <div className="mt-3 max-h-64 space-y-2 overflow-y-auto pr-1">
-                    {legalSignalHits.map((hit) => {
-                      const itemIndex = stagedQueue.findIndex((item) => item.id === hit.sourceItemId);
+                    {sharedRunLegalSignalHits.map((hit) => {
+                      const itemIndex = sharedRunQueue.findIndex((item) => item.id === hit.sourceItemId);
                       return (
                         <div key={hit.id} className="rounded border border-amber-300/20 bg-black/20 p-2.5">
                           <div className="flex flex-wrap items-start justify-between gap-2">
@@ -6206,7 +6397,7 @@ export default function MasterEvidenceWorkspace() {
                               <div className="font-semibold text-slate-100">หน้า {hit.page} · {hit.phrase}</div>
                               <div className="mt-1 break-words text-[11px] text-amber-100">“{hit.text}”</div>
                               <div className="mt-1 text-[10px] text-slate-500">
-                                {hit.sourceFileName} · SHA {hit.sourceSha256?.slice(0, 12) || "ไม่มี"} · พิกัด {Math.round(hit.bounds.x)},{Math.round(hit.bounds.y)} · OCR {Math.round(hit.confidence * 100)}% · {hit.provisionId}
+                                {hit.sourceFileName} · SHA {hit.sourceSha256?.slice(0, 12) || "ไม่มี"} · {hit.bounds ? `พิกัด ${Math.round(hit.bounds.x)},${Math.round(hit.bounds.y)}` : "ไม่มีพิกัดใน Run"} · {hit.confidence == null ? "ความเชื่อมั่นไม่อยู่ใน Run" : `OCR ${Math.round(hit.confidence * 100)}%`} · {hit.provisionId}
                               </div>
                             </div>
                             <button

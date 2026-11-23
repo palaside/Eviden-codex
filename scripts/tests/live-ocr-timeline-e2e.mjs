@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "@playwright/test";
 import { validateEvidenceTimelineRun } from "../../src/utils/evidence-timeline-run.mjs";
+import { getModeProcessingNotice } from "../../src/utils/evidence-detection-pipeline.mjs";
 
 const [baseUrl, imagePath, evidenceDir] = process.argv.slice(2);
 assert.ok(baseUrl && imagePath && evidenceDir, "Usage: node scripts/tests/live-ocr-timeline-e2e.mjs <baseUrl> <imagePath> <evidenceDir>");
@@ -38,9 +39,20 @@ try {
   });
 
   await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
-  await page.getByRole("button", { name: "CHAT (แชท)" }).click();
   await page.locator("#evidence-file-input").setInputFiles(imagePath);
   await page.getByText(fileName, { exact: false }).first().waitFor({ state: "visible" });
+  const modeNotice = page.getByTestId("mode-processing-notice");
+  await modeNotice.waitFor({ state: "visible", timeout: 15_000 });
+  const assertModeNotice = async (mode) => {
+    const visibleText = await modeNotice.innerText();
+    assert.ok(visibleText.includes(getModeProcessingNotice(mode)), `Expected the visible notice for ${mode}; received: ${visibleText}`);
+  };
+  await page.getByRole("button", { name: "CHAT (แชท)" }).click();
+  await assertModeNotice("CHAT");
+  await page.getByRole("button", { name: "SLIP (สลิป)" }).click();
+  await assertModeNotice("SLIP");
+  await page.getByRole("button", { name: "CHAT (แชท)" }).click();
+  await assertModeNotice("CHAT");
   const processButton = page.getByRole("button", { name: /เริ่มประมวลผลพยานหลักฐาน/ });
   await processButton.click();
   await page.getByText(/กำลังประมวลผลแบบ Cross-Matching/).waitFor({ state: "visible", timeout: 10_000 });
@@ -96,6 +108,8 @@ try {
     },
     browser_errors: browserErrors,
     assertions: {
+      chat_mode_notice_visible: "PASS",
+      slip_mode_notice_visible: "PASS",
       real_image_uploaded_through_ui: "PASS",
       live_gemini_response_from_ui_flow: "PASS",
       timeline_run_created_and_rendered: "PASS",

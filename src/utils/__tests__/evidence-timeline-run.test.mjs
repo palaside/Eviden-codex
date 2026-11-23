@@ -21,6 +21,17 @@ test("creates a run record with transaction source coordinates and a stable run 
       meta: { sha256: "a".repeat(64) },
       enhancementArtifact: { status: "success", engine: "opencv-forensic-fallback", sourceSha256: "a".repeat(64), derivedSha256: "c".repeat(64), reviewOnly: true },
       chatSlices: ["page-1", "page-2"],
+      chatEvidenceLayers: [{ pageNumber: 2, layer2: [{
+        text: "โอนให้ก่อน เดี๋ยวคืนเงิน",
+        confidence: 0.92,
+        bounds: { x: 20, y: 30, width: 100, height: 20 },
+        sourceReferences: [{
+          sourceItemId: "chat-evidence-1",
+          fileName: "chat.png",
+          sha256: "a".repeat(64),
+          bounds: { x: 120, y: 230, width: 100, height: 20 },
+        }],
+      }] }],
       embeddedSlips: [{
         id: "slip-candidate-1",
         sourceItemId: "chat-evidence-1",
@@ -47,6 +58,9 @@ test("creates a run record with transaction source coordinates and a stable run 
   assert.deepEqual(run.events[0].source.bounds, { x: 10, y: 20, width: 300, height: 400 });
   assert.equal(run.events[0].fields.amount.value, "13500.00");
   assert.equal(run.events[0].review_status, "REVIEW_REQUIRED");
+  assert.equal(run.chat_messages[0].text, "โอนให้ก่อน เดี๋ยวคืนเงิน");
+  assert.equal(run.chat_messages[0].source_evidence_id, "chat-evidence-1");
+  assert.deepEqual(run.chat_messages[0].bounds, { x: 120, y: 230, width: 100, height: 20 });
   assert.deepEqual(timeline.validateEvidenceTimelineRun(run), { ok: true, errors: [] });
   const tamperedRun = structuredClone(run);
   tamperedRun.sources[0].image_enhancement.source_sha256 = "d".repeat(64);
@@ -74,4 +88,20 @@ test("keeps unknown fields and duplicate files explicit without counting them as
   assert.equal(run.events[0].detection_status, "NOT_FOUND");
   assert.equal(run.sources[1].processing_status, "READ_ONLY_DUPLICATE");
   assert.equal(run.sources[1].duplicate_of, "#1 slip.jpg");
+});
+
+test("marks a run PARTIAL when an OCR page fails even if another page produced a candidate", () => {
+  assert.equal(timeline.resolveEvidenceTimelineFinalStatus({
+    queueSaved: true,
+    queue: [{ status: "done", isDuplicate: false }, { status: "done", isDuplicate: true }],
+    failedOcrPageCount: 1,
+  }), "PARTIAL");
+});
+
+test("marks a run COMPLETED only when queue persistence and all processing stages succeed", () => {
+  assert.equal(timeline.resolveEvidenceTimelineFinalStatus({
+    queueSaved: true,
+    queue: [{ status: "done", isDuplicate: false }],
+    failedOcrPageCount: 0,
+  }), "COMPLETED");
 });

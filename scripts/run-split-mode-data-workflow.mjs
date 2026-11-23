@@ -4,12 +4,13 @@ import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
 const root = process.cwd();
-const evidenceDir = resolve(root, "docs/testing/split-mode-contract-2026-11-23");
+const fixtureDir = resolve(root, "docs/testing/split-mode-contract-2026-11-23");
+const evidenceDir = resolve(process.env.DATA_DRIVEN_EVIDENCE_DIR || fixtureDir);
 const outputDir = resolve(evidenceDir, "data-driven-workflow");
 await mkdir(outputDir, { recursive: true });
 
 const scenarios = [
-  { id: "chat-not-found", mode: "CHAT", request: resolve(evidenceDir, "chat-request.json"), result: resolve(evidenceDir, "chat-result.json") },
+  { id: "chat-not-found", mode: "CHAT", request: resolve(fixtureDir, "chat-request.json"), result: resolve(fixtureDir, "chat-result.json") },
   { id: "slip-not-found", mode: "SLIP", request: resolve(outputDir, "slip-request.json"), result: resolve(outputDir, "slip-result.json") },
 ];
 

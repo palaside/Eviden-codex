@@ -67,8 +67,8 @@ export interface CourtCoverSheetData {
 export interface HashManifestEntry {
   no: number;
   file_name: string;
-  file_type: "CHAT" | "SLIP" | "REPORT" | "LEDGER";
-  size_bytes: number;
-  sha256: string;
+  file_type: "CHAT" | "SLIP" | "REPORT" | "LEDGER" | "NOT_FOUND";
+  size_bytes: number | null;
+  sha256: string | null;
   intake_timestamp: string;
 }

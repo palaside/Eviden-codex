@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyUniqueEvidenceItems } from "../evidence-detection-pipeline.mjs";
+import { classifyUniqueEvidenceItems, getModeProcessingNotice } from "../evidence-detection-pipeline.mjs";
+
+test("processing notice describes automatic CHAT extraction and slip detection", () => {
+  assert.match(getModeProcessingNotice("CHAT"), /โหมดแชท.*Gemini.*OpenTyphoon/);
+  assert.doesNotMatch(getModeProcessingNotice("CHAT"), /ปิดการตรวจสลิปอัตโนมัติ/);
+});
+
+test("processing notice describes standalone SLIP extraction without chat mixing", () => {
+  const notice = getModeProcessingNotice("SLIP");
+  assert.match(notice, /โหมดสลิป.*Gemini.*OpenTyphoon/);
+  assert.doesNotMatch(notice, /ข้อความแชท/);
+});
 
 test("rechecks filename-classified slips with image signals and skips exact duplicates", async () => {
   const slipNamedChat = { id: "chat-named-slip", category: "SLIP", file: { name: "slip-proof.jpg" } };

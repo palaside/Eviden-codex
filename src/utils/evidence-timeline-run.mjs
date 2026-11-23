@@ -1,6 +1,22 @@
 const ALLOWED_MODES = new Set(["CHAT", "SLIP"]);
 const ALLOWED_STATUSES = new Set(["QUEUED", "RUNNING", "COMPLETED", "PARTIAL", "FAILED", "INTERRUPTED"]);
 
+/** @param {{ queueSaved?: boolean, queue?: Array<{ isDuplicate?: boolean, status?: string }>, failedOcrPageCount?: number, failedQrPageCount?: number, preparationFailureCount?: number }} options
+ * @returns {"COMPLETED" | "PARTIAL"}
+ */
+export function resolveEvidenceTimelineFinalStatus({
+  queueSaved,
+  queue = [],
+  failedOcrPageCount = 0,
+  failedQrPageCount = 0,
+  preparationFailureCount = 0,
+} = {}) {
+  const failedItem = queue.some((item) => !item?.isDuplicate && item?.status === "error");
+  const failedStage = [failedOcrPageCount, failedQrPageCount, preparationFailureCount]
+    .some((count) => Number.isFinite(count) && count > 0);
+  return queueSaved === true && !failedItem && !failedStage ? "COMPLETED" : "PARTIAL";
+}
+
 function field(value, kind = "text") {
   if (value == null || value === "") return { value: null, status: "NOT_FOUND" };
   if (kind === "amount") {
@@ -37,7 +53,8 @@ function getRecords(item) {
   return [];
 }
 
-export function createEvidenceTimelineRun({ runId, mode, stage, status, startedAt, updatedAt, queue }) {
+/** @param {{ runId: string, mode: "CHAT" | "SLIP", stage: string, status: "QUEUED" | "RUNNING" | "COMPLETED" | "PARTIAL" | "FAILED" | "INTERRUPTED", startedAt: string, updatedAt: string, queue: any[], externalPipeline?: any }} options */
+export function createEvidenceTimelineRun({ runId, mode, stage, status, startedAt, updatedAt, queue, externalPipeline = null }) {
   if (typeof runId !== "string" || !/^run-[a-zA-Z0-9-]{8,100}$/.test(runId)) throw new TypeError("Invalid timeline run_id.");
   if (!ALLOWED_MODES.has(mode)) throw new TypeError("Invalid timeline mode.");
   if (typeof stage !== "string" || !stage.trim()) throw new TypeError("Timeline stage is required.");
@@ -66,6 +83,27 @@ export function createEvidenceTimelineRun({ runId, mode, stage, status, startedA
   }));
   const sourceById = new Map(runQueue.map((item) => [item.id, item]));
   const events = [];
+  const chatMessages = runQueue.flatMap((item) => {
+    if (item.category !== "CHAT" || !Array.isArray(item.chatEvidenceLayers)) return [];
+    return item.chatEvidenceLayers.flatMap((page) => (page.layer2 || []).flatMap((line, lineIndex) => {
+      if (typeof line.text !== "string" || !line.text.trim()) return [];
+      const refs = Array.isArray(line.sourceReferences) ? line.sourceReferences : [];
+      const sourceRef = refs.find((ref) => ref.sourceItemId === item.id) || refs[0] || {};
+      const sourceId = sourceRef.sourceItemId || item.id;
+      const sourceItem = sourceById.get(sourceId) || item;
+      return [{
+        message_id: `${runId}:chat:${item.id}:${page.pageNumber || 1}:${lineIndex + 1}`,
+        source_evidence_id: String(sourceId),
+        file_name: sourceRef.fileName || sourceItem.file?.name || item.file?.name || "unknown",
+        source_sha256: sourceRef.sha256 || sourceItem.meta?.sha256 || null,
+        page_number: page.pageNumber || null,
+        bounds: sourceRef.bounds || line.bounds || null,
+        text: line.text,
+        status: line.confidence != null && line.confidence < 0.5 ? "UNCERTAIN" : "EXTRACTED",
+        provenance: "raw_ocr",
+      }];
+    }));
+  });
 
   for (const [sourceIndex, item] of runQueue.entries()) {
     const source = sources[sourceIndex];
@@ -155,6 +193,7 @@ export function createEvidenceTimelineRun({ runId, mode, stage, status, startedA
     started_at: startedAt,
     updated_at: updatedAt,
     sources,
+    chat_messages: chatMessages,
     events: events.sort((a, b) => a.sequence - b.sequence),
     summary: {
       source_count: sources.length,
@@ -163,6 +202,7 @@ export function createEvidenceTimelineRun({ runId, mode, stage, status, startedA
       confirmed_count: events.filter((event) => event.review_status === "CONFIRMED").length,
       review_required_count: events.filter((event) => event.review_status === "REVIEW_REQUIRED").length,
     },
+    external_pipeline: externalPipeline,
   };
 }
 
